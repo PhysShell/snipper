@@ -313,9 +313,7 @@ pub fn match_postfix(postfix: &PostfixContext, rules: &[Rule]) -> Vec<Candidate>
             label: rule.label.clone(),
             edit: TextEdit {
                 range: postfix.range,
-                new_text: rule
-                    .body
-                    .replace("$receiver", &escape_snippet_text(&postfix.receiver)),
+                new_text: substitute_variable(&rule.body, "$receiver", &postfix.receiver),
             },
         };
         match (&rule.requires, type_known) {
@@ -331,6 +329,34 @@ pub fn match_postfix(postfix: &PostfixContext, rules: &[Rule]) -> Vec<Candidate>
     tier0.extend(tier1);
     tier0.extend(tier2);
     tier0
+}
+
+/// Replaces every `variable` in a snippet body with `text`, kept literal: snippet syntax in
+/// `text` is escaped, and a field right before it (`$0$selection` with `42`) is written as
+/// `${0}` so the digits of `text` do not join its number.
+fn substitute_variable(body: &str, variable: &str, text: &str) -> String {
+    let escaped = escape_snippet_text(text);
+    let text_starts_with_digit = escaped.starts_with(|c: char| c.is_ascii_digit());
+    let mut result = String::with_capacity(body.len() + escaped.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(variable) {
+        let before = &rest[..at];
+        let number_start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let field_number = &before[number_start..];
+        let field_before = !field_number.is_empty() && before[..number_start].ends_with('$');
+        if text_starts_with_digit && field_before {
+            result.push_str(&before[..number_start]);
+            result.push('{');
+            result.push_str(field_number);
+            result.push('}');
+        } else {
+            result.push_str(before);
+        }
+        result.push_str(&escaped);
+        rest = &rest[at + variable.len()..];
+    }
+    result.push_str(rest);
+    result
 }
 
 /// Escapes source text for an LSP snippet body, so a `$` in the receiver stays literal.
@@ -495,9 +521,7 @@ pub fn match_surround(ctx: &SurroundContext, rules: &[Rule]) -> Vec<Candidate> {
         .iter()
         .filter(|r| r.kind == RuleKind::Surround)
         .map(|r| {
-            let new_text = r
-                .body
-                .replace("$selection", &escape_snippet_text(&ctx.selected_text));
+            let new_text = substitute_variable(&r.body, "$selection", &ctx.selected_text);
             Candidate {
                 trigger: r.trigger.clone(),
                 label: r.label.clone(),
@@ -587,6 +611,36 @@ mod tests {
             snippet_to_plain_text(&candidates[0].edit.new_text),
             "if (x) { Log(\"$1\"); }"
         );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn match_surround_keeps_a_selection_that_starts_with_digits_after_a_field() {
+        let rules = vec![Rule {
+            kind: RuleKind::Surround,
+            trigger: "paren".to_owned(),
+            label: "paren".to_owned(),
+            body: "($0$selection)".to_owned(),
+            requires: None,
+        }];
+        let ctx = SurroundContext {
+            selected_text: "42".to_owned(),
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 2,
+                },
+            },
+        };
+
+        let candidates = match_surround(&ctx, &rules);
+
+        assert_eq!(candidates[0].edit.new_text, "(${0}42)");
+        assert_eq!(snippet_to_plain_text(&candidates[0].edit.new_text), "(42)");
     }
 
     fn postfix_ctx(receiver: &str, trigger: &str) -> PostfixContext {
