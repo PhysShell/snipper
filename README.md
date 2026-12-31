@@ -24,7 +24,9 @@ changes apply to the next completion.
 
 - Visual Studio: the folder is set in Tools > Options > Snipper (default
   `%APPDATA%\Snipper\snippets`); Extensions > Snipper > Edit user snippets
-  creates `csharp\snippets.toml` with examples and opens it. Command rules run
+  creates `csharp\snippets.toml` with examples and opens it. Completion and
+  commands follow a new folder at once; surround actions (Quick Actions) pick it
+  up after Visual Studio restarts. Command rules run
   as `Snipper.RunCommand <trigger>` in the Command Window, and Snipper
   commands can be bound to keys in Tools > Options > Keyboard.
 - Other editors: pass `userSnippetsDir` in the LSP `initializationOptions`, or

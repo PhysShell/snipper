@@ -3,8 +3,11 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio;
+using Microsoft.VisualStudio.ComponentModelHost;
+using Microsoft.VisualStudio.Editor;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
+using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.TextManager.Interop;
 
 namespace Snipper.VisualStudio
@@ -62,25 +65,34 @@ namespace Snipper.VisualStudio
             (SnipperOptionsPage)GetDialogPage(typeof(SnipperOptionsPage));
 
         /// <summary>
-        /// The code editor the user worked in last, even when focus is elsewhere (for example
-        /// in the Command Window); null when no code editor is open.
+        /// The caret in the code editor the user worked in last, even when focus is elsewhere
+        /// (for example in the Command Window); null when no code editor is open.
         /// </summary>
-        public async Task<IVsTextView?> GetActiveCodeViewAsync(CancellationToken cancellationToken)
+        internal async Task<CaretTarget?> GetCaretTargetAsync(CancellationToken cancellationToken)
         {
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
 
-            if (await GetServiceAsync(typeof(SVsTextManager)) is not IVsTextManager2 textManager)
+            if (await GetServiceAsync(typeof(SVsTextManager)) is not IVsTextManager2 textManager
+                || await GetServiceAsync(typeof(SComponentModel)) is not IComponentModel componentModel)
                 return null;
 
             textManager.GetActiveView2(0, null, (uint)_VIEWFRAMETYPE.vftCodeWindow, out IVsTextView? view);
-            return view;
+            if (view is null)
+                return null;
+
+            var textView = componentModel.GetService<IVsEditorAdaptersFactoryService>().GetWpfTextView(view);
+            if (textView is null)
+                return null;
+
+            var caret = textView.Caret.Position.BufferPosition;
+            return new CaretTarget(view, caret.Snapshot.TextBuffer, caret.Snapshot.CreateTrackingPoint(caret, PointTrackingMode.Negative));
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                SnipperServer.Instance.Stop();
+                SnipperServer.Instance.Shutdown();
             }
             base.Dispose(disposing);
         }

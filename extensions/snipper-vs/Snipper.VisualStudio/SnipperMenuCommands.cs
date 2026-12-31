@@ -101,8 +101,8 @@ namespace Snipper.VisualStudio
 
         private static async Task InsertCommandSnippetAsync(SnipperPackage package, string snipperCommandId, CancellationToken cancellationToken)
         {
-            var view = await package.GetActiveCodeViewAsync(cancellationToken);
-            if (view is null)
+            var target = await package.GetCaretTargetAsync(cancellationToken);
+            if (target is null)
             {
                 await SnipperLog.WriteAsync("Open a C# file to insert " + snipperCommandId + ".");
                 return;
@@ -123,12 +123,13 @@ namespace Snipper.VisualStudio
                 deadline.CancelAfter(CommandTimeout);
                 try
                 {
+                    // WithCancellation: a request already sent may otherwise wait for an answer that never comes.
                     body = await SnipperLspRpc.ExecuteCommandAsync(
                         process.StandardOutput.BaseStream,
                         process.StandardInput.BaseStream,
                         snipperCommandId,
                         settings.UserSnippetsFolder,
-                        deadline.Token);
+                        deadline.Token).WithCancellation(deadline.Token);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -146,7 +147,7 @@ namespace Snipper.VisualStudio
                 await SnipperLog.WriteAsync("No command rule " + snipperCommandId + " in the built-in or user snippets.");
                 return;
             }
-            await TabstopInserter.InsertAsync(view, body!);
+            await target.InsertAsync(body!);
         }
 
         private static void StopQuietly(System.Diagnostics.Process process)

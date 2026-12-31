@@ -26,6 +26,8 @@ namespace Snipper.VisualStudio
         private readonly Dictionary<string, int> documentVersions = new Dictionary<string, int>(StringComparer.Ordinal);
         private Process? process;
         private JsonRpc? rpc;
+        private readonly object lifetimeLock = new object();
+        private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
         private SnipperSettings? startedWith;
         private SnipperSettings? reportedMissingFor;
 
@@ -40,8 +42,6 @@ namespace Snipper.VisualStudio
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(RequestTimeout);
                 var connection = await EnsureStartedAsync(settings).ConfigureAwait(false);
                 if (connection is null)
                 {
@@ -49,11 +49,14 @@ namespace Snipper.VisualStudio
                 }
                 else
                 {
+                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    deadline.CancelAfter(RequestTimeout);
                     await SendDocumentAsync(connection, uri, text).WithCancellation(deadline.Token).ConfigureAwait(false);
+                    // WithCancellation: a request already sent may otherwise wait for an answer that never comes.
                     result = await connection.InvokeWithParameterObjectAsync<JToken?>(
                         "textDocument/completion",
                         new { textDocument = new { uri }, position = new { line, character } },
-                        deadline.Token).ConfigureAwait(false);
+                        deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -106,15 +109,38 @@ namespace Snipper.VisualStudio
             }
         }
 
-        /// <summary>Ends the server process; the next request starts a new one.</summary>
-        public void Stop()
+        /// <summary>Ends the server for good, also one still starting; called when Visual Studio unloads the package.</summary>
+        public void Shutdown()
+        {
+            JsonRpc? stoppedConnection;
+            Process? stoppedProcess;
+            lock (lifetimeLock)
+            {
+                lifetime.Cancel();
+                stoppedConnection = rpc;
+                stoppedProcess = process;
+            }
+            stoppedConnection?.Dispose();
+            if (stoppedProcess != null)
+            {
+                KillQuietly(stoppedProcess);
+            }
+        }
+
+        /// <summary>Ends the server process; the next request starts a new one. Call only while holding the gate.</summary>
+        private void Stop()
         {
             documentVersions.Clear();
             startedWith = null;
-            var stoppedConnection = rpc;
-            var stoppedProcess = process;
-            rpc = null;
-            process = null;
+            JsonRpc? stoppedConnection;
+            Process? stoppedProcess;
+            lock (lifetimeLock)
+            {
+                stoppedConnection = rpc;
+                stoppedProcess = process;
+                rpc = null;
+                process = null;
+            }
             stoppedConnection?.Dispose();
             if (stoppedProcess != null)
             {
@@ -158,6 +184,10 @@ namespace Snipper.VisualStudio
                 return rpc;
             }
             Stop();
+            if (lifetime.IsCancellationRequested)
+            {
+                return null;
+            }
 
             var serverPath = SnipperBinaryLocator.Resolve(settings.ServerPath);
             if (serverPath is null)
@@ -174,14 +204,15 @@ namespace Snipper.VisualStudio
                 AddServerMessageHandlers(connection, SnipperLog.WriteAsync);
                 connection.StartListening();
 
-                using var timeout = new CancellationTokenSource(InitializeTimeout);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                timeout.CancelAfter(InitializeTimeout);
                 await connection.InvokeWithParameterObjectAsync<JToken>("initialize", new
                 {
                     processId = Process.GetCurrentProcess().Id,
                     rootUri = (string?)null,
                     capabilities = new { },
                     initializationOptions = new { userSnippetsDir = settings.UserSnippetsFolder },
-                }, timeout.Token).ConfigureAwait(false);
+                }, timeout.Token).WithCancellation(timeout.Token).ConfigureAwait(false);
                 await connection.NotifyWithParameterObjectAsync("initialized", new { })
                     .WithCancellation(timeout.Token).ConfigureAwait(false);
             }
@@ -193,8 +224,23 @@ namespace Snipper.VisualStudio
                 throw;
             }
 
-            process = started;
-            rpc = connection;
+            var published = false;
+            lock (lifetimeLock)
+            {
+                if (!lifetime.IsCancellationRequested)
+                {
+                    process = started;
+                    rpc = connection;
+                    published = true;
+                }
+            }
+            if (!published)
+            {
+                connection.Dispose();
+                KillQuietly(started);
+                started.Dispose();
+                return null;
+            }
             startedWith = settings;
             reportedMissingFor = null;
             return connection;

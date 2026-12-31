@@ -26,10 +26,22 @@ namespace Snipper.VisualStudio
             // not the view. If the buffer is missing or does not support expansion
             // (e.g. a non-code view), bail out cleanly without inserting anything.
             view.GetBuffer(out var buffer);
-            if (buffer is not IVsExpansion expansion)
+            if (buffer is not IVsExpansion)
                 return;
 
             view.GetCaretPos(out var line, out var col);
+            await InsertAsync(view, line, col, lspBody);
+        }
+
+        /// <summary>Insert <paramref name="lspBody"/> at a zero-based line and column with tabstop navigation active.</summary>
+        public static async Task InsertAsync(IVsTextView view, int line, int col, string lspBody)
+        {
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+            view.GetBuffer(out var buffer);
+            if (buffer is not IVsExpansion expansion)
+                return;
+
             var indent = string.Empty;
             if (ErrorHandler.Succeeded(buffer.GetLengthOfLine(line, out var length))
                 && ErrorHandler.Succeeded(buffer.GetLineText(line, 0, line, length, out var lineText)))
