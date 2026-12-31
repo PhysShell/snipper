@@ -182,6 +182,40 @@ fn lsp_completion_smoke() {
     shutdown_server(stdin, &mut stdout, 3, &mut child);
 }
 
+/// After `didClose` the server no longer knows the document, so it has nothing to complete.
+#[test]
+fn lsp_closed_document_is_forgotten() {
+    let (mut stdin, mut stdout, mut child) =
+        start_server("var y = users.fod;", "file:///closed.cs");
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": { "textDocument": { "uri": "file:///closed.cs" } }
+        })
+        .to_string(),
+    );
+    write_msg(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": "file:///closed.cs" },
+                "position": { "line": 0, "character": 17 }
+            }
+        })
+        .to_string(),
+    );
+
+    let resp = read_response(&mut stdout, 2);
+
+    assert_eq!(resp["result"], serde_json::Value::Null);
+    shutdown_server(stdin, &mut stdout, 3, &mut child);
+}
+
 /// `workspace/executeCommand` for a built-in command must return a snippet body
 /// string containing tabstop placeholders — never `null`.
 #[test]

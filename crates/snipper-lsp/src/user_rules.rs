@@ -20,22 +20,33 @@ pub(crate) struct LoadedPacks {
 #[derive(Debug, Default)]
 pub(crate) struct UserPackCache {
     fingerprint: Option<Fingerprint>,
+    /// The folder state whose last read failed; it is read again on every call.
+    failed_read: Option<Fingerprint>,
     loaded: LoadedPacks,
 }
 
 impl UserPackCache {
-    /// Returns the current rules and whether they were re-read by this call.
+    /// Returns the current rules and whether they changed in this call, so are worth reporting.
     pub(crate) fn refresh(&mut self, folder: &Path) -> (&LoadedPacks, bool) {
         let fingerprint = fingerprint(folder);
-        let changed = self.fingerprint.as_ref() != Some(&fingerprint);
-        if changed {
-            let (loaded, read_failed) = load_packs(&fingerprint);
-            self.loaded = loaded;
-            // A pack that could not be read (for example, locked while being saved) is tried
-            // again on the next call: its size and time will not change once it is readable.
-            self.fingerprint = if read_failed { None } else { Some(fingerprint) };
+        if self.fingerprint.as_ref() == Some(&fingerprint) {
+            return (&self.loaded, false);
         }
-        (&self.loaded, changed)
+        let (loaded, read_failed) = load_packs(&fingerprint);
+        let same_failed_read = self.failed_read.as_ref() == Some(&fingerprint)
+            && loaded.problems == self.loaded.problems
+            && loaded.rules.len() == self.loaded.rules.len();
+        self.loaded = loaded;
+        // A pack that could not be read (for example, locked while being saved) is tried
+        // again on the next call: its size and time will not change once it is readable.
+        if read_failed {
+            self.fingerprint = None;
+            self.failed_read = Some(fingerprint);
+        } else {
+            self.fingerprint = Some(fingerprint);
+            self.failed_read = None;
+        }
+        (&self.loaded, !same_failed_read)
     }
 }
 
@@ -154,9 +165,12 @@ mod tests {
             .open(&pack)
             .unwrap();
         let mut cache = UserPackCache::default();
-        let (locked, _) = cache.refresh(&folder);
+        let (locked, first_report) = cache.refresh(&folder);
+        assert!(first_report);
         assert!(locked.rules.is_empty());
         assert_eq!(locked.problems.len(), 1);
+        let (_, reported_again) = cache.refresh(&folder);
+        assert!(!reported_again);
         drop(lock);
 
         let (loaded, changed) = cache.refresh(&folder);

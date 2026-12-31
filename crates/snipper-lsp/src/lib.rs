@@ -17,7 +17,8 @@ use snippercore::{
     built_in_csharp_command_rules, built_in_csharp_postfix_rules, built_in_csharp_prefix_rules,
     built_in_csharp_surround_rules, built_in_typescript_postfix_rules,
     built_in_typescript_prefix_rules, built_in_typescript_surround_rules, find_command,
-    match_postfix, match_prefix, match_surround, merge_rules, Rule, RuleKind, SurroundContext,
+    match_postfix, match_prefix, match_surround, merge_rules, snippet_to_plain_text, Rule,
+    RuleKind, SurroundContext,
 };
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -27,10 +28,11 @@ use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
     CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit,
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, ExecuteCommandOptions,
-    ExecuteCommandParams, InitializeParams, InitializeResult, InitializedParams, InsertTextFormat,
-    MessageType, Position as LspPosition, Range as LspRange, ServerCapabilities, ServerInfo,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit as LspTextEdit, Url, WorkspaceEdit,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    ExecuteCommandOptions, ExecuteCommandParams, InitializeParams, InitializeResult,
+    InitializedParams, InsertTextFormat, MessageType, Position as LspPosition, Range as LspRange,
+    ServerCapabilities, ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextEdit as LspTextEdit, Url, WorkspaceEdit,
 };
 use tower_lsp::{Client, LanguageServer};
 use user_rules::UserPackCache;
@@ -384,6 +386,10 @@ impl LanguageServer for SnipperLsp {
         }
     }
 
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        self.docs.write().await.remove(&params.text_document.uri);
+    }
+
     async fn execute_command(
         &self,
         params: ExecuteCommandParams,
@@ -508,7 +514,8 @@ impl LanguageServer for SnipperLsp {
                     uri.clone(),
                     vec![LspTextEdit {
                         range: core_range_to_lsp(c.edit.range),
-                        new_text: c.edit.new_text,
+                        // A workspace edit is applied as plain text, so fields would stay as markup.
+                        new_text: snippet_to_plain_text(&c.edit.new_text),
                     }],
                 )]));
                 CodeActionOrCommand::CodeAction(CodeAction {

@@ -345,6 +345,103 @@ fn escape_snippet_text(text: &str) -> String {
     escaped
 }
 
+/// The text an LSP snippet body inserts when its fields are left as they are.
+///
+/// Each field becomes its default (the first non-empty `${N:default}` of that number), `$0`
+/// disappears and `\\`, `\$`, `\}` become the character they escape. For edits that cannot
+/// carry fields.
+#[must_use]
+pub fn snippet_to_plain_text(body: &str) -> String {
+    let (pieces, defaults) = parse_snippet(body);
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            SnippetPiece::Text(text) => text,
+            SnippetPiece::Field(number) => defaults.get(&number).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+enum SnippetPiece {
+    Text(String),
+    Field(u32),
+}
+
+fn parse_snippet(body: &str) -> (Vec<SnippetPiece>, std::collections::HashMap<u32, String>) {
+    let chars: Vec<char> = body.chars().collect();
+    let mut pieces = Vec::new();
+    let mut defaults = std::collections::HashMap::new();
+    let mut text = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        let next = chars.get(index + 1).copied();
+        if ch == '\\' && matches!(next, Some('\\' | '$' | '}')) {
+            text.extend(next);
+            index += 2;
+            continue;
+        }
+        if ch == '$' {
+            if let Some((number, default, end)) = parse_field(&chars, index) {
+                pieces.push(SnippetPiece::Text(std::mem::take(&mut text)));
+                pieces.push(SnippetPiece::Field(number));
+                if !default.is_empty() {
+                    defaults.entry(number).or_insert(default);
+                }
+                index = end;
+                continue;
+            }
+        }
+        text.push(ch);
+        index += 1;
+    }
+    pieces.push(SnippetPiece::Text(text));
+    (pieces, defaults)
+}
+
+/// Parses `$N`, `${N}` or `${N:default}` at `start`: the number, the unescaped default
+/// and the index just past the field. `None` when no field starts there.
+fn parse_field(chars: &[char], start: usize) -> Option<(u32, String, usize)> {
+    let braced = chars.get(start + 1) == Some(&'{');
+    let digits_start = if braced { start + 2 } else { start + 1 };
+    let digits_end = chars[digits_start.min(chars.len())..]
+        .iter()
+        .position(|c| !c.is_ascii_digit())
+        .map_or(chars.len(), |offset| digits_start + offset);
+    if digits_end == digits_start {
+        return None;
+    }
+    let number: u32 = chars[digits_start..digits_end]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    if !braced {
+        return Some((number, String::new(), digits_end));
+    }
+    match chars.get(digits_end) {
+        Some('}') => Some((number, String::new(), digits_end + 1)),
+        Some(':') => {
+            let mut default = String::new();
+            let mut index = digits_end + 1;
+            while let Some(&ch) = chars.get(index) {
+                let next = chars.get(index + 1).copied();
+                if ch == '\\' && matches!(next, Some('\\' | '$' | '}')) {
+                    default.extend(next);
+                    index += 2;
+                } else if ch == '}' {
+                    return Some((number, default, index + 1));
+                } else {
+                    default.push(ch);
+                    index += 1;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` when `rule` should be offered given `receiver_type`.
 ///
 /// Conservative: when the sidecar is unavailable (`None`) or returned an empty
@@ -398,7 +495,9 @@ pub fn match_surround(ctx: &SurroundContext, rules: &[Rule]) -> Vec<Candidate> {
         .iter()
         .filter(|r| r.kind == RuleKind::Surround)
         .map(|r| {
-            let new_text = r.body.replace("$selection", &ctx.selected_text);
+            let new_text = r
+                .body
+                .replace("$selection", &escape_snippet_text(&ctx.selected_text));
             Candidate {
                 trigger: r.trigger.clone(),
                 label: r.label.clone(),
@@ -439,6 +538,56 @@ fn sort_candidates(candidates: &mut [Candidate], typed: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn snippet_to_plain_text_keeps_defaults_and_drops_fields() {
+        let cases = [
+            (
+                "if (${1:condition})\n{\n    $0\n}",
+                "if (condition)\n{\n    \n}",
+            ),
+            ("${1:a} = $1 + ${2}", "a = a + "),
+            ("$1 then ${1:late}", "late then late"),
+            ("cost \\$5 \\} \\\\ $ ${x}", "cost $5 } \\ $ ${x}"),
+            ("${1:C:\\Temp\\}}", "C:\\Temp}"),
+        ];
+        for (body, plain) in cases {
+            assert_eq!(snippet_to_plain_text(body), plain, "{body}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn match_surround_keeps_snippet_syntax_in_the_selection() {
+        let rules = vec![Rule {
+            kind: RuleKind::Surround,
+            trigger: "if".to_owned(),
+            label: "if".to_owned(),
+            body: "if (${1:x}) { $selection }".to_owned(),
+            requires: None,
+        }];
+        let ctx = SurroundContext {
+            selected_text: "Log(\"$1\");".to_owned(),
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 10,
+                },
+            },
+        };
+
+        let candidates = match_surround(&ctx, &rules);
+
+        assert_eq!(
+            snippet_to_plain_text(&candidates[0].edit.new_text),
+            "if (x) { Log(\"$1\"); }"
+        );
+    }
 
     fn postfix_ctx(receiver: &str, trigger: &str) -> PostfixContext {
         PostfixContext {
