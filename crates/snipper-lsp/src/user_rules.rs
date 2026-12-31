@@ -93,7 +93,7 @@ mod tests {
         let mut cache = UserPackCache::default();
         let (loaded, _) = cache.refresh(Path::new("Z:\\does\\not\\exist\\snipper"));
         assert!(loaded.rules.is_empty());
-        assert!(loaded.problems.is_empty());
+        assert_eq!(loaded.problems, Vec::<String>::new());
     }
 
     #[test]
