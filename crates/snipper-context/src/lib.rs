@@ -428,6 +428,14 @@ fn classify_at(
         };
     }
 
+    if let Some(postfix) = extract_bare_dot_context(source, node, offset) {
+        return ClassifiedContext {
+            lexical: LexicalClass::CodeAfterDot,
+            postfix: Some(postfix),
+            prefix: None,
+        };
+    }
+
     // Text-based prefix extraction: if the characters immediately before the
     // cursor form an identifier-like word (letter/underscore start), this is a
     // prefix trigger site.  We do this after all CST prime-directive checks so
@@ -464,6 +472,31 @@ fn extract_postfix_context(
         receiver,
         trigger,
         range: Range { start, end },
+        receiver_type: None,
+    })
+}
+
+/// Postfix context for a cursor right after a dot with nothing typed yet (`users.|`),
+/// so an editor that asks once per completion session gets every postfix rule
+/// and filters them while the trigger is typed. The trigger is empty.
+#[cfg(feature = "backend-treesitter")]
+fn extract_bare_dot_context(
+    source: &str,
+    dot: tree_sitter::Node<'_>,
+    offset: usize,
+) -> Option<PostfixContext> {
+    if dot.kind() != "." || dot.end_byte() != offset {
+        return None;
+    }
+    let receiver_node = dot.prev_sibling().filter(tree_sitter::Node::is_named)?;
+    let receiver = source.get(receiver_node.byte_range())?.to_owned();
+    Some(PostfixContext {
+        receiver,
+        trigger: String::new(),
+        range: Range {
+            start: byte_to_position(source, receiver_node.start_byte()),
+            end: byte_to_position(source, offset),
+        },
         receiver_type: None,
     })
 }
@@ -683,6 +716,38 @@ mod tests {
             .expect("CodeAfterDot must have PostfixContext");
         assert_eq!(postfix.receiver, "users");
         assert_eq!(postfix.trigger, "fod");
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_cursor_right_after_dot_is_a_postfix_site_with_empty_trigger() {
+        let backend = TreeSitterBackend::csharp();
+        for (source, receiver) in [
+            ("class C { void M() { users. } }", "users"),
+            ("class C { void M() { var d = users. } }", "users"),
+            ("class C { void M() { a.b(). } }", "a.b()"),
+        ] {
+            let offset = source.rfind('.').unwrap() + 1;
+            let classified = backend.classify(source, offset).unwrap();
+            assert_eq!(classified.lexical, LexicalClass::CodeAfterDot, "{source}");
+            let postfix = classified
+                .postfix
+                .expect("CodeAfterDot must have PostfixContext");
+            assert_eq!(postfix.receiver, receiver, "{source}");
+            assert_eq!(postfix.trigger, "", "{source}");
+            assert_eq!(postfix.range.end.character as usize, offset, "{source}");
+        }
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_dot_in_string_or_comment_is_not_a_postfix_site() {
+        let backend = TreeSitterBackend::csharp();
+        for source in ["var s = \"users. \";", "// users. "] {
+            let offset = source.find('.').unwrap() + 1;
+            let classified = backend.classify(source, offset).unwrap();
+            assert_ne!(classified.lexical, LexicalClass::CodeAfterDot, "{source}");
+        }
     }
 
     #[cfg(feature = "lang-csharp")]
