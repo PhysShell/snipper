@@ -103,6 +103,9 @@ struct LanguageRules {
     postfix_receiver_field: &'static str,
     /// Rules for recognising declaration-name sites.
     decl_name_rules: &'static [DeclNameRule],
+    /// Ancestors that make a dot with nothing after it an expression site;
+    /// elsewhere (namespaces, usings, base lists, member names) it is not.
+    bare_dot_scope_kinds: &'static [&'static str],
 }
 
 // C# language rules (tree-sitter-c-sharp grammar)
@@ -121,6 +124,7 @@ static CSHARP_RULES: LanguageRules = LanguageRules {
     postfix_trigger_field: "name",
     postfix_trigger_kinds: &["identifier"],
     postfix_receiver_field: "expression",
+    bare_dot_scope_kinds: &["block"],
     decl_name_rules: &[
         // type_parameter: the identifier IS the type param — no field check.
         DeclNameRule {
@@ -237,6 +241,7 @@ static TYPESCRIPT_RULES: LanguageRules = LanguageRules {
     postfix_trigger_field: "property",
     postfix_trigger_kinds: &["property_identifier"],
     postfix_receiver_field: "object",
+    bare_dot_scope_kinds: &["statement_block"],
     decl_name_rules: &[
         DeclNameRule {
             parent_kind: "function_declaration",
@@ -428,7 +433,7 @@ fn classify_at(
         };
     }
 
-    if let Some(postfix) = extract_bare_dot_context(source, node, offset) {
+    if let Some(postfix) = extract_bare_dot_context(source, node, offset, rules) {
         return ClassifiedContext {
             lexical: LexicalClass::CodeAfterDot,
             postfix: Some(postfix),
@@ -484,11 +489,29 @@ fn extract_bare_dot_context(
     source: &str,
     dot: tree_sitter::Node<'_>,
     offset: usize,
+    rules: &LanguageRules,
 ) -> Option<PostfixContext> {
     if dot.kind() != "." || dot.end_byte() != offset {
         return None;
     }
-    let receiver_node = dot.prev_sibling().filter(tree_sitter::Node::is_named)?;
+    // `users.|tod` already has a member name; replacing up to the caret would leave it behind.
+    let member_name_follows = dot
+        .next_sibling()
+        .is_some_and(|next| next.start_byte() == offset);
+    if member_name_follows || !is_inside_any(dot, rules.bare_dot_scope_kinds) {
+        return None;
+    }
+    let is_receiver = |node: &tree_sitter::Node<'_>| {
+        node.is_named() && !rules.comment_node_kinds.contains(&node.kind())
+    };
+    // Some grammars put a trailing dot alone in an ERROR node after the receiver.
+    let lone_in_error = dot
+        .parent()
+        .filter(|parent| parent.is_error() && parent.child_count() == 1);
+    let receiver_node = dot
+        .prev_sibling()
+        .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))
+        .filter(is_receiver)?;
     let receiver = source.get(receiver_node.byte_range())?.to_owned();
     Some(PostfixContext {
         receiver,
@@ -499,6 +522,18 @@ fn extract_bare_dot_context(
         },
         receiver_type: None,
     })
+}
+
+#[cfg(feature = "backend-treesitter")]
+fn is_inside_any(node: tree_sitter::Node<'_>, kinds: &[&str]) -> bool {
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        if kinds.contains(&ancestor.kind()) {
+            return true;
+        }
+        current = ancestor.parent();
+    }
+    false
 }
 
 /// Extract [`PrefixContext`] from the word immediately before `offset` in `source`.
@@ -726,8 +761,9 @@ mod tests {
             ("class C { void M() { users. } }", "users"),
             ("class C { void M() { var d = users. } }", "users"),
             ("class C { void M() { a.b(). } }", "a.b()"),
+            ("class C { void M() { users.\n Save(); } }", "users"),
         ] {
-            let offset = source.rfind('.').unwrap() + 1;
+            let offset = source.find(". ").or_else(|| source.find(".\n")).unwrap() + 1;
             let classified = backend.classify(source, offset).unwrap();
             assert_eq!(classified.lexical, LexicalClass::CodeAfterDot, "{source}");
             let postfix = classified
@@ -747,6 +783,37 @@ mod tests {
             let offset = source.find('.').unwrap() + 1;
             let classified = backend.classify(source, offset).unwrap();
             assert_ne!(classified.lexical, LexicalClass::CodeAfterDot, "{source}");
+        }
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn typescript_cursor_right_after_dot_is_a_postfix_site_with_empty_trigger() {
+        let backend = TreeSitterBackend::typescript();
+        let source = "function f() { users. }";
+        let offset = source.find('.').unwrap() + 1;
+        let postfix = backend.classify(source, offset).unwrap().postfix;
+        assert_eq!(
+            postfix.map(|p| (p.receiver, p.trigger)),
+            Some(("users".to_owned(), String::new()))
+        );
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_dot_outside_an_expression_is_not_a_postfix_site() {
+        let backend = TreeSitterBackend::csharp();
+        for (source, caret_before) in [
+            ("namespace MyApp. ", " "),
+            ("using System. ", " "),
+            ("class Foo : System. { }", " {"),
+            ("class C : IFoo { void IFoo.Run() { } }", "Run"),
+            ("class C { void M() { users /* note */ . } }", " }"),
+            ("class C { void M() { users.tod } }", "tod"),
+        ] {
+            let offset = source.rfind(caret_before).unwrap();
+            let classified = backend.classify(source, offset).unwrap();
+            assert_eq!(classified.postfix, None, "{source}");
         }
     }
 
