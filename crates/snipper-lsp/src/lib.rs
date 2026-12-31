@@ -191,6 +191,8 @@ impl Language {
 struct InitializationOptions {
     /// Folder with the user's rule packs; `SNIPPER_USER_SNIPPETS` is used when absent.
     user_snippets_dir: Option<PathBuf>,
+    /// `false` leaves completion to another component of the client; default `true`.
+    completion: Option<bool>,
 }
 
 /// Try to locate the Roslyn sidecar executable.
@@ -308,16 +310,21 @@ impl LanguageServer for SnipperLsp {
             .map(|r| format!("snipper.{}", r.trigger))
             .collect();
 
+        let completion_provider = options
+            .completion
+            .unwrap_or(true)
+            .then(|| CompletionOptions {
+                resolve_provider: Some(true),
+                trigger_characters: Some(vec![".".to_owned()]),
+                ..Default::default()
+            });
+
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(
                     TextDocumentSyncKind::FULL,
                 )),
-                completion_provider: Some(CompletionOptions {
-                    resolve_provider: Some(true),
-                    trigger_characters: Some(vec![".".to_owned()]),
-                    ..Default::default()
-                }),
+                completion_provider,
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands,

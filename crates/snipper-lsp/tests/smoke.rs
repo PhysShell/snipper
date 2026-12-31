@@ -276,3 +276,26 @@ fn lsp_completion_offers_user_rules_and_rereads_them() {
     shutdown_server(stdin, &mut stdout, 4, &mut child);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// With `completion: false` the server leaves completion to the client and
+/// keeps its other capabilities.
+#[test]
+fn lsp_completion_can_be_left_to_the_client() {
+    let ((stdin, mut stdout, mut child), result) = start_server_with(
+        "",
+        "file:///plain.cs",
+        &serde_json::json!({ "completion": false }),
+    );
+
+    assert!(
+        result["capabilities"]["completionProvider"].is_null(),
+        "completionProvider must be absent; got: {}",
+        result["capabilities"]
+    );
+    assert_eq!(
+        result["capabilities"]["codeActionProvider"],
+        serde_json::json!(true)
+    );
+
+    shutdown_server(stdin, &mut stdout, 2, &mut child);
+}
