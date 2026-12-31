@@ -494,24 +494,17 @@ fn extract_bare_dot_context(
     if dot.kind() != "." || dot.end_byte() != offset {
         return None;
     }
-    // `users.|tod` already has a member name; replacing up to the caret would leave it behind.
-    let member_name_follows = dot
-        .next_sibling()
-        .is_some_and(|next| next.start_byte() == offset);
-    if member_name_follows || !is_inside_any(dot, rules.bare_dot_scope_kinds) {
+    if member_name_follows(source, dot) || !is_inside_any(dot, rules.bare_dot_scope_kinds) {
         return None;
     }
-    let is_receiver = |node: &tree_sitter::Node<'_>| {
-        node.is_named() && !rules.comment_node_kinds.contains(&node.kind())
-    };
     // Some grammars put a trailing dot alone in an ERROR node after the receiver.
     let lone_in_error = dot
         .parent()
         .filter(|parent| parent.is_error() && parent.child_count() == 1);
-    let receiver_node = dot
+    let before_dot = dot
         .prev_sibling()
-        .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))
-        .filter(is_receiver)?;
+        .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))?;
+    let receiver_node = expression_ending(before_dot, rules)?;
     let receiver = source.get(receiver_node.byte_range())?.to_owned();
     Some(PostfixContext {
         receiver,
@@ -522,6 +515,45 @@ fn extract_bare_dot_context(
         },
         receiver_type: None,
     })
+}
+
+/// The expression that ends where `node` ends: `node` itself, or its last named descendant
+/// when `node` is an unfinished statement or declaration (`var d = users` → `users`).
+/// `None` when anything, such as `;`, follows that expression inside `node`.
+#[cfg(feature = "backend-treesitter")]
+fn expression_ending<'tree>(
+    node: tree_sitter::Node<'tree>,
+    rules: &LanguageRules,
+) -> Option<tree_sitter::Node<'tree>> {
+    let is_container = |kind: &str| {
+        kind.ends_with("statement") || kind.ends_with("declaration") || kind.ends_with("declarator")
+    };
+    let mut current = node;
+    while is_container(current.kind()) {
+        let last_index = u32::try_from(current.named_child_count().checked_sub(1)?).ok()?;
+        let last = current.named_child(last_index)?;
+        if last.end_byte() != node.end_byte() {
+            return None;
+        }
+        current = last;
+    }
+    let is_receiver = current.is_named() && !rules.comment_node_kinds.contains(&current.kind());
+    is_receiver.then_some(current)
+}
+
+/// Whether a member name already follows the dot on its line (`users.|tod`, `users.| tod`):
+/// replacing up to the caret would leave it behind.
+#[cfg(feature = "backend-treesitter")]
+fn member_name_follows(source: &str, dot: tree_sitter::Node<'_>) -> bool {
+    let Some(next) = dot.next_named_sibling() else {
+        return false;
+    };
+    if next.is_missing() {
+        return false;
+    }
+    source
+        .get(dot.end_byte()..next.start_byte())
+        .is_some_and(|between| !between.contains('\n'))
 }
 
 #[cfg(feature = "backend-treesitter")]
@@ -803,18 +835,54 @@ mod tests {
     #[test]
     fn csharp_dot_outside_an_expression_is_not_a_postfix_site() {
         let backend = TreeSitterBackend::csharp();
-        for (source, caret_before) in [
-            ("namespace MyApp. ", " "),
-            ("using System. ", " "),
-            ("class Foo : System. { }", " {"),
-            ("class C : IFoo { void IFoo.Run() { } }", "Run"),
-            ("class C { void M() { users /* note */ . } }", " }"),
-            ("class C { void M() { users.tod } }", "tod"),
+        for marked in [
+            "namespace MyApp.‸ ",
+            "using System.‸ ",
+            "class Foo : System.‸ { }",
+            "class C : IFoo { void IFoo.‸Run() { } }",
+            "class C { void M() { users /* note */ .‸ } }",
+            "class C { void M() { users.‸tod } }",
+            "class C { void M() { users.‸ tod } }",
+            "class C { void M() { users.‸Select<int>(); } }",
+            "class C { void M() { Save(); .‸ } }",
+            "class C { void M() { var x = 1; .‸ } }",
         ] {
-            let offset = source.rfind(caret_before).unwrap();
-            let classified = backend.classify(source, offset).unwrap();
-            assert_eq!(classified.postfix, None, "{source}");
+            let (source, offset) = caret(marked);
+            let classified = backend.classify(&source, offset).unwrap();
+            assert_eq!(classified.postfix, None, "{marked}");
         }
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_dot_before_a_closing_token_is_a_postfix_site() {
+        let backend = TreeSitterBackend::csharp();
+        for marked in [
+            "class C { void M() { Foo(users.‸); } }",
+            "class C { void M() { var x = users.‸; } }",
+        ] {
+            let (source, offset) = caret(marked);
+            let postfix = backend.classify(&source, offset).unwrap().postfix;
+            assert_eq!(
+                postfix.map(|p| p.receiver),
+                Some("users".to_owned()),
+                "{marked}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn typescript_dot_after_a_statement_is_not_a_postfix_site() {
+        let backend = TreeSitterBackend::typescript();
+        let (source, offset) = caret("function f() { const result = 1; .‸ }");
+        assert_eq!(backend.classify(&source, offset).unwrap().postfix, None);
+    }
+
+    /// The source without its caret marker `‸`, and the byte offset of the marker.
+    fn caret(marked: &str) -> (String, usize) {
+        let offset = marked.find('‸').expect("caret marker");
+        (marked.replacen('‸', "", 1), offset)
     }
 
     #[cfg(feature = "lang-csharp")]
