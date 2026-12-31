@@ -80,4 +80,52 @@ public class LspSnippetConverterTests
 
         Assert.Contains($"<ID>{expectedFragment}</ID>", xml);
     }
+
+    private static string CodeOf(string xml) =>
+        Regex.Match(xml, @"<!\[CDATA\[(.*)\]\]>", RegexOptions.Singleline).Groups[1].Value;
+
+    private static string DelimiterOf(string xml)
+    {
+        var match = Regex.Match(xml, "<Code Language=\"CSharp\" Delimiter=\"(.)\"");
+        return match.Success ? match.Groups[1].Value : "$";
+    }
+
+    [Fact]
+    public void LiteralDollar_KeptWithAnotherDelimiter()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("Console.WriteLine($\"{${1:name}}\");$0");
+
+        var delimiter = DelimiterOf(xml);
+        Assert.NotEqual("$", delimiter);
+        Assert.Equal($"Console.WriteLine($\"{{{delimiter}name{delimiter}}}\");{delimiter}end{delimiter}", CodeOf(xml));
+    }
+
+    [Fact]
+    public void EscapedDollar_BecomesLiteralDollar()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("var price = \"\\$5\";");
+
+        var delimiter = DelimiterOf(xml);
+        Assert.NotEqual("$", delimiter);
+        Assert.Equal("var price = \"$5\";", CodeOf(xml));
+    }
+
+    [Fact]
+    public void BareTabstops_BecomeFields()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("Call($1, ${2});$0");
+
+        Assert.Equal("Call($field1$, $field2$);$end$", CodeOf(xml));
+        Assert.Contains("<ID>field1</ID>", xml);
+        Assert.Contains("<ID>field2</ID>", xml);
+    }
+
+    [Fact]
+    public void SameLabelOnDifferentNumbers_TwoFields()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("${1:x} = ${2:x};");
+
+        Assert.Equal("$x$ = $x2$;", CodeOf(xml));
+        Assert.Equal(2, Regex.Matches(xml, "<Literal>").Count);
+    }
 }

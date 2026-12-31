@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -26,35 +27,56 @@ namespace Snipper.VisualStudio
             return TabstopReferenceRegex.Replace(body, string.Empty);
         }
 
+        // One pass over the LSP snippet syntax this converter supports: \$, ${N:label}, ${N}, $N and a lone $.
+        private static readonly Regex SnippetTokenRegex =
+            new(@"\\\$|\$\{(\d+):([^}]*)\}|\$\{(\d+)\}|\$(\d+)|\$", RegexOptions.Compiled);
+
+        private static readonly char[] DelimiterCandidates = { '$', '~', '`', '§', '¤', '\u2063' };
+
         /// <summary>
-        /// Converts an LSP snippet body to a VS XML snippet document.
-        /// Returns (xmlContent, orderedDeclarations) where xmlContent is the
-        /// full snippet XML and orderedDeclarations is the list of field IDs in
-        /// tab-order (same order as they appear first in the body).
+        /// Converts an LSP snippet body to a VS XML snippet document. Fields are declared in
+        /// tab order (first occurrence); a field number used again mirrors the first one.
+        /// When the body has a literal <c>$</c>, another delimiter is declared for the fields.
         /// </summary>
         public static string ToVsSnippetXml(string lspBody, string title = "Snipper")
         {
-            // Collect placeholder info in first-occurrence order (tab order).
-            var seen = new Dictionary<string, string>(); // id → label
+            var fieldIds = new Dictionary<string, string>();
             var ordered = new List<(string id, string label)>();
+            var parts = new List<(bool isField, string text)>();
 
-            var body = PlaceholderRegex.Replace(lspBody, m =>
+            var position = 0;
+            foreach (Match match in SnippetTokenRegex.Matches(lspBody))
             {
-                var num = m.Groups[1].Value;
-                var label = m.Groups[2].Value;
-                var id = SanitizeId(label, num);
+                parts.Add((false, lspBody.Substring(position, match.Index - position)));
+                position = match.Index + match.Length;
 
-                if (!seen.ContainsKey(num))
+                var number = match.Groups[1].Success ? match.Groups[1].Value
+                    : match.Groups[3].Success ? match.Groups[3].Value
+                    : match.Groups[4].Value;
+                if (number.Length == 0)
                 {
-                    seen[num] = id;
+                    parts.Add((false, "$"));
+                    continue;
+                }
+                if (number == "0")
+                {
+                    parts.Add((true, "end"));
+                    continue;
+                }
+                if (!fieldIds.TryGetValue(number, out var id))
+                {
+                    var label = match.Groups[2].Success ? match.Groups[2].Value : string.Empty;
+                    id = UniqueId(SanitizeId(label, number), number, fieldIds.Values);
+                    fieldIds[number] = id;
                     ordered.Add((id, label));
                 }
+                parts.Add((true, id));
+            }
+            parts.Add((false, lspBody.Substring(position)));
 
-                return $"${seen[num]}$";
-            });
-
-            // Replace $0 with VS $end$
-            body = FinalCursorRegex.Replace(body, "$end$");
+            var literalText = string.Concat(parts.Where(p => !p.isField).Select(p => p.text));
+            var delimiter = DelimiterCandidates.First(c => literalText.IndexOf(c) < 0);
+            var body = string.Concat(parts.Select(p => p.isField ? delimiter + p.text + delimiter : p.text));
 
             var sb = new StringBuilder();
             sb.AppendLine("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
@@ -79,8 +101,9 @@ namespace Snipper.VisualStudio
                 sb.AppendLine("      </Declarations>");
             }
 
-            sb.AppendLine("      <Code Language=\"CSharp\"><![CDATA[");
-            sb.Append(body);
+            var delimiterAttribute = delimiter == '$' ? string.Empty : $" Delimiter=\"{delimiter}\"";
+            sb.Append($"      <Code Language=\"CSharp\"{delimiterAttribute}><![CDATA[");
+            sb.Append(body.Replace("]]>", "]]]]><![CDATA[>"));
             sb.AppendLine("]]></Code>");
             sb.AppendLine("    </Snippet>");
             sb.AppendLine("  </CodeSnippet>");
@@ -89,6 +112,10 @@ namespace Snipper.VisualStudio
             return sb.ToString();
         }
 
+        private static string UniqueId(string id, string number, IEnumerable<string> taken)
+        {
+            return taken.Contains(id) ? id + number : id;
+        }
         private static string SanitizeId(string label, string fallbackNum)
         {
             // VS snippet IDs must be valid XML NCNames; strip non-alphanumeric chars.
