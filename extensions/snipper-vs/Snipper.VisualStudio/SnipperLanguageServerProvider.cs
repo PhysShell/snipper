@@ -37,6 +37,7 @@ namespace Snipper.VisualStudio
         {
             var settings = await SnipperPackage.GetSettingsAsync(token);
             userSnippetsFolder = settings.UserSnippetsFolder;
+            await TaskScheduler.Default;
 
             var serverPath = SnipperBinaryLocator.Resolve(settings.ServerPath);
             if (serverPath is null)

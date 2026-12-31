@@ -4,6 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Threading;
 
 namespace Snipper.VisualStudio
 {
@@ -19,6 +20,8 @@ namespace Snipper.VisualStudio
 
         public const string UserSnippetsFileName = "snippets.toml";
 
+        private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(10);
+
         private const string UserSnippetsTemplate =
 @"# Your C# snippets. Snipper reads every *.toml file in this folder; saved changes apply to the next completion.
 # A rule with the same type and trigger as a built-in one replaces it.
@@ -26,7 +29,7 @@ namespace Snipper.VisualStudio
 # type = ""prefix""   — typed on its own:          ctor<Tab>
 # type = ""postfix""  — typed after an expression: users.dbg<Tab>, $receiver is the expression
 # type = ""surround"" — a code action on a selection, $selection is the selected text
-# type = ""command""  — Extensions > Snipper > Run command snippet, or Snipper.RunCommand <trigger> in the Command Window
+# type = ""command""  — Snipper.RunCommand <trigger> in the Command Window
 # Fields: ${1:default}, $2, and $0 for the final caret position.
 
 # [[rules]]
@@ -98,7 +101,14 @@ namespace Snipper.VisualStudio
 
         private static async Task InsertCommandSnippetAsync(SnipperPackage package, string snipperCommandId, CancellationToken cancellationToken)
         {
+            var view = await package.GetActiveCodeViewAsync(cancellationToken);
+            if (view is null)
+            {
+                await SnipperLog.WriteAsync("Open a C# file to insert " + snipperCommandId + ".");
+                return;
+            }
             var settings = await SnipperPackage.GetSettingsAsync(cancellationToken);
+            await TaskScheduler.Default;
             var serverPath = SnipperBinaryLocator.Resolve(settings.ServerPath);
             if (serverPath is null)
             {
@@ -108,7 +118,9 @@ namespace Snipper.VisualStudio
 
             string? body;
             using (var process = SnipperProcess.Start(serverPath))
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
+                deadline.CancelAfter(CommandTimeout);
                 try
                 {
                     body = await SnipperLspRpc.ExecuteCommandAsync(
@@ -116,7 +128,12 @@ namespace Snipper.VisualStudio
                         process.StandardInput.BaseStream,
                         snipperCommandId,
                         settings.UserSnippetsFolder,
-                        cancellationToken);
+                        deadline.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    await SnipperLog.WriteAsync("snipper-lsp did not answer " + snipperCommandId + " in time.");
+                    return;
                 }
                 finally
                 {
@@ -129,7 +146,7 @@ namespace Snipper.VisualStudio
                 await SnipperLog.WriteAsync("No command rule " + snipperCommandId + " in the built-in or user snippets.");
                 return;
             }
-            await package.InsertSnippetBodyAsync(body!, cancellationToken);
+            await TabstopInserter.InsertAsync(view, body!);
         }
 
         private static void StopQuietly(System.Diagnostics.Process process)
@@ -149,6 +166,7 @@ namespace Snipper.VisualStudio
         private static async Task EditUserSnippetsAsync(SnipperPackage package, CancellationToken cancellationToken)
         {
             var settings = await SnipperPackage.GetSettingsAsync(cancellationToken);
+            await TaskScheduler.Default;
             var file = EnsureUserSnippetsFile(settings.UserSnippetsFolder);
             await package.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
             VsShellUtilities.OpenDocument(package, file);

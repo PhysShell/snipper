@@ -51,6 +51,7 @@
       <Button guid="guidSnipperCommandSet" id="RunCommand" priority="0x0400" type="Button">
         <Parent guid="guidSnipperCommandSet" id="SnippetCommandsGroup" />
         <CommandFlag>AllowParams</CommandFlag>
+        <CommandFlag>CommandWellOnly</CommandFlag>
         <Strings>
           <ButtonText>Run command snippet</ButtonText>
           <CanonicalName>.Snipper.RunCommand</CanonicalName>

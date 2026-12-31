@@ -48,10 +48,10 @@ namespace Snipper.VisualStudio
             {
                 await mainThread.SwitchToMainThreadAsync(cancellationToken);
                 var services = AsyncServiceProvider.GlobalProvider;
-                if (services != null && await services.GetServiceAsync(typeof(SVsShell)) is IVsShell shell)
+                if (services != null && await services.GetServiceAsync(typeof(SVsShell)) is IVsShell7 shell)
                 {
                     var guid = new Guid(PackageGuidString);
-                    shell.LoadPackage(ref guid, out _);
+                    await shell.LoadPackageAsync(ref guid);
                 }
             }
             var current = Instance?.options;
@@ -62,21 +62,27 @@ namespace Snipper.VisualStudio
             (SnipperOptionsPage)GetDialogPage(typeof(SnipperOptionsPage));
 
         /// <summary>
-        /// Insert <paramref name="lspSnippetBody"/> at the active caret position with
-        /// the current snippet fallback. Must be called on the UI thread.
+        /// The code editor the user worked in last, even when focus is elsewhere (for example
+        /// in the Command Window); null when no code editor is open.
         /// </summary>
-        public async Task InsertSnippetBodyAsync(string lspSnippetBody, CancellationToken cancellationToken)
+        public async Task<IVsTextView?> GetActiveCodeViewAsync(CancellationToken cancellationToken)
         {
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
 
             if (await GetServiceAsync(typeof(SVsTextManager)) is not IVsTextManager2 textManager)
-                return;
+                return null;
 
-            textManager.GetActiveView2(1, null, (uint)_VIEWFRAMETYPE.vftCodeWindow, out IVsTextView? view);
-            if (view is null)
-                return;
+            textManager.GetActiveView2(0, null, (uint)_VIEWFRAMETYPE.vftCodeWindow, out IVsTextView? view);
+            return view;
+        }
 
-            await TabstopInserter.InsertAsync(view, lspSnippetBody);
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                SnipperServer.Instance.Stop();
+            }
+            base.Dispose(disposing);
         }
     }
 }
