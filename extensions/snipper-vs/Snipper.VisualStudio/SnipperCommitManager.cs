@@ -57,18 +57,24 @@ namespace Snipper.VisualStudio
 
             var snapshot = buffer.CurrentSnapshot;
             var start = edit.Start.GetPoint(snapshot);
-            var end = session.ApplicableToSpan.GetEndPoint(snapshot);
+            var end = edit.End.GetPoint(snapshot);
             if (end < start)
             {
                 end = start;
             }
-            var afterDelete = buffer.Delete(new Span(start, end - start));
-            var insertAt = edit.Start.GetPoint(afterDelete);
-            var line = afterDelete.GetLineFromPosition(insertAt.Position);
-            var snippet = LspSnippetConverter.IndentContinuationLines(edit.NewText, LspSnippetConverter.LeadingWhitespace(line.GetText()));
-            if (!TabstopInserter.InsertSpecificSnippet(expansion, line.LineNumber, insertAt.Position - line.Start.Position, snippet))
+            var startLine = snapshot.GetLineFromPosition(start);
+            var endLine = snapshot.GetLineFromPosition(end);
+            var snippet = LspSnippetConverter.IndentContinuationLines(edit.NewText, LspSnippetConverter.LeadingWhitespace(startLine.GetText()));
+            var replaced = new TextSpan
             {
-                buffer.Insert(insertAt.Position, LspSnippetConverter.ToPlainText(snippet));
+                iStartLine = startLine.LineNumber,
+                iStartIndex = start.Position - startLine.Start.Position,
+                iEndLine = endLine.LineNumber,
+                iEndIndex = end.Position - endLine.Start.Position,
+            };
+            if (!TabstopInserter.InsertSpecificSnippet(expansion, replaced, snippet))
+            {
+                buffer.Replace(new Span(start, end - start), LspSnippetConverter.ToPlainText(snippet));
             }
             return CommitResult.Handled;
         }

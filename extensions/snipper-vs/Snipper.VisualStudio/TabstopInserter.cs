@@ -48,10 +48,6 @@ namespace Snipper.VisualStudio
         /// </summary>
         internal static bool InsertSpecificSnippet(IVsExpansion expansion, int line, int col, string lspBody)
         {
-            var snippetNode = ParseSnippetXml(LspSnippetConverter.ToVsSnippetXml(lspBody));
-            if (snippetNode is null)
-                return false;
-
             var insertionPoint = new TextSpan
             {
                 iStartLine = line,
@@ -59,10 +55,19 @@ namespace Snipper.VisualStudio
                 iEndLine = line,
                 iEndIndex = col,
             };
+            return InsertSpecificSnippet(expansion, insertionPoint, lspBody);
+        }
+
+        /// <summary>Replaces <paramref name="replaced"/> with the snippet in one edit.</summary>
+        internal static bool InsertSpecificSnippet(IVsExpansion expansion, TextSpan replaced, string lspBody)
+        {
+            var snippetNode = ParseSnippetXml(LspSnippetConverter.ToVsSnippetXml(lspBody));
+            if (snippetNode is null)
+                return false;
 
             var result = expansion.InsertSpecificExpansion(
                 snippetNode,
-                insertionPoint,
+                replaced,
                 NullExpansionClient.Instance,
                 CSharpLanguageGuid,
                 null,

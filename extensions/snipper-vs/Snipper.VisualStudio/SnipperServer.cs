@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.VisualStudio.Threading;
 using Newtonsoft.Json.Linq;
 using StreamJsonRpc;
 
@@ -11,61 +13,92 @@ namespace Snipper.VisualStudio
 {
     /// <summary>
     /// The snipper-lsp process that serves the in-process completion source. Started on first use,
-    /// restarted after it exits or when the server path or user snippets folder changes.
+    /// restarted after it exits, stops answering, or when the server path or user snippets folder changes.
     /// </summary>
     internal sealed class SnipperServer
     {
         public static SnipperServer Instance { get; } = new SnipperServer();
+
+        private static readonly TimeSpan InitializeTimeout = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(5);
 
         private readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
         private readonly Dictionary<string, int> documentVersions = new Dictionary<string, int>(StringComparer.Ordinal);
         private Process? process;
         private JsonRpc? rpc;
         private SnipperSettings? startedWith;
+        private SnipperSettings? reportedMissingFor;
 
         /// <summary>
         /// Sends the whole document and asks for completion at a zero-based line and UTF-16 column.
-        /// Returns null when no server could be started or the server went away.
+        /// Returns null when no server could be started, it went away or it did not answer in time.
         /// </summary>
         public async Task<JToken?> CompletionAsync(SnipperSettings settings, string uri, string text, int line, int character, CancellationToken cancellationToken)
         {
+            JToken? result = null;
+            string? problem = null;
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var connection = await EnsureStartedAsync(settings, cancellationToken).ConfigureAwait(false);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                deadline.CancelAfter(RequestTimeout);
+                var connection = await EnsureStartedAsync(settings).ConfigureAwait(false);
                 if (connection is null)
                 {
-                    return null;
-                }
-
-                if (documentVersions.TryGetValue(uri, out var version))
-                {
-                    documentVersions[uri] = version + 1;
-                    await connection.NotifyWithParameterObjectAsync("textDocument/didChange", new
-                    {
-                        textDocument = new { uri, version = version + 1 },
-                        contentChanges = new[] { new { text } },
-                    }).ConfigureAwait(false);
+                    problem = ReportMissingOnce(settings);
                 }
                 else
                 {
-                    documentVersions[uri] = 1;
-                    await connection.NotifyWithParameterObjectAsync("textDocument/didOpen", new
-                    {
-                        textDocument = new { uri, languageId = "csharp", version = 1, text },
-                    }).ConfigureAwait(false);
+                    await SendDocumentAsync(connection, uri, text).WithCancellation(deadline.Token).ConfigureAwait(false);
+                    result = await connection.InvokeWithParameterObjectAsync<JToken?>(
+                        "textDocument/completion",
+                        new { textDocument = new { uri }, position = new { line, character } },
+                        deadline.Token).ConfigureAwait(false);
                 }
-
-                return await connection.InvokeWithParameterObjectAsync<JToken?>(
-                    "textDocument/completion",
-                    new { textDocument = new { uri }, position = new { line, character } },
-                    cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception exception) when (exception is ConnectionLostException || exception is ObjectDisposedException || exception is IOException)
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                await SnipperLog.WriteAsync("snipper-lsp connection lost: " + exception.Message).ConfigureAwait(false);
+                problem = "snipper-lsp did not answer in time; it will be restarted.";
                 Stop();
-                return null;
+            }
+            catch (RemoteInvocationException exception)
+            {
+                problem = "snipper-lsp failed to complete: " + exception.Message;
+            }
+            catch (Exception exception) when (IsConnectionFailure(exception))
+            {
+                problem = "snipper-lsp connection lost: " + exception.Message;
+                Stop();
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+            if (problem != null)
+            {
+                await SnipperLog.WriteAsync(problem).ConfigureAwait(false);
+            }
+            return result;
+        }
+
+        /// <summary>Forgets a document whose last view closed, so neither side keeps its text.</summary>
+        public async Task CloseDocumentAsync(string uri)
+        {
+            await gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!documentVersions.Remove(uri) || rpc is null)
+                {
+                    return;
+                }
+                using var deadline = new CancellationTokenSource(RequestTimeout);
+                await rpc.NotifyWithParameterObjectAsync("textDocument/didClose", new { textDocument = new { uri } })
+                    .WithCancellation(deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is OperationCanceledException || IsConnectionFailure(exception))
+            {
+                Stop();
             }
             finally
             {
@@ -73,7 +106,52 @@ namespace Snipper.VisualStudio
             }
         }
 
-        private async Task<JsonRpc?> EnsureStartedAsync(SnipperSettings settings, CancellationToken cancellationToken)
+        /// <summary>Ends the server process; the next request starts a new one.</summary>
+        public void Stop()
+        {
+            documentVersions.Clear();
+            startedWith = null;
+            var stoppedConnection = rpc;
+            var stoppedProcess = process;
+            rpc = null;
+            process = null;
+            stoppedConnection?.Dispose();
+            if (stoppedProcess != null)
+            {
+                KillQuietly(stoppedProcess);
+                stoppedProcess.Dispose();
+            }
+        }
+
+        /// <summary>Routes the server's window/logMessage and window/showMessage notifications to <paramref name="write"/>.</summary>
+        internal static void AddServerMessageHandlers(JsonRpc connection, Func<string, Task> write)
+        {
+            connection.AddLocalRpcMethod("window/logMessage", new Func<JToken, Task>(message => write((string?)message["message"] ?? message.ToString())));
+            connection.AddLocalRpcMethod("window/showMessage", new Func<JToken, Task>(message => write((string?)message["message"] ?? message.ToString())));
+        }
+
+        private async Task SendDocumentAsync(JsonRpc connection, string uri, string text)
+        {
+            if (documentVersions.TryGetValue(uri, out var version))
+            {
+                documentVersions[uri] = version + 1;
+                await connection.NotifyWithParameterObjectAsync("textDocument/didChange", new
+                {
+                    textDocument = new { uri, version = version + 1 },
+                    contentChanges = new[] { new { text } },
+                }).ConfigureAwait(false);
+            }
+            else
+            {
+                documentVersions[uri] = 1;
+                await connection.NotifyWithParameterObjectAsync("textDocument/didOpen", new
+                {
+                    textDocument = new { uri, languageId = "csharp", version = 1, text },
+                }).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<JsonRpc?> EnsureStartedAsync(SnipperSettings settings)
         {
             if (rpc != null && process != null && !process.HasExited && settings.Equals(startedWith))
             {
@@ -84,50 +162,72 @@ namespace Snipper.VisualStudio
             var serverPath = SnipperBinaryLocator.Resolve(settings.ServerPath);
             if (serverPath is null)
             {
-                await SnipperLog.WriteAsync("snipper-lsp.exe was not found: set its path in Tools > Options > Snipper.").ConfigureAwait(false);
                 return null;
             }
 
             var started = SnipperProcess.Start(serverPath);
-            var connection = new JsonRpc(new HeaderDelimitedMessageHandler(
-                started.StandardInput.BaseStream, started.StandardOutput.BaseStream, new JsonMessageFormatter()));
-            connection.AddLocalRpcMethod("window/logMessage", new Func<JToken, Task>(message => SnipperLog.WriteAsync((string?)message["message"] ?? message.ToString())));
-            connection.AddLocalRpcMethod("window/showMessage", new Func<JToken, Task>(message => SnipperLog.WriteAsync((string?)message["message"] ?? message.ToString())));
-            connection.StartListening();
-
-            await connection.InvokeWithParameterObjectAsync<JToken>("initialize", new
+            JsonRpc? connection = null;
+            try
             {
-                processId = Process.GetCurrentProcess().Id,
-                rootUri = (string?)null,
-                capabilities = new { },
-                initializationOptions = new { userSnippetsDir = settings.UserSnippetsFolder },
-            }, cancellationToken).ConfigureAwait(false);
-            await connection.NotifyWithParameterObjectAsync("initialized", new { }).ConfigureAwait(false);
+                connection = new JsonRpc(new HeaderDelimitedMessageHandler(
+                    started.StandardInput.BaseStream, started.StandardOutput.BaseStream, new JsonMessageFormatter()));
+                AddServerMessageHandlers(connection, SnipperLog.WriteAsync);
+                connection.StartListening();
+
+                using var timeout = new CancellationTokenSource(InitializeTimeout);
+                await connection.InvokeWithParameterObjectAsync<JToken>("initialize", new
+                {
+                    processId = Process.GetCurrentProcess().Id,
+                    rootUri = (string?)null,
+                    capabilities = new { },
+                    initializationOptions = new { userSnippetsDir = settings.UserSnippetsFolder },
+                }, timeout.Token).ConfigureAwait(false);
+                await connection.NotifyWithParameterObjectAsync("initialized", new { })
+                    .WithCancellation(timeout.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                connection?.Dispose();
+                KillQuietly(started);
+                started.Dispose();
+                throw;
+            }
 
             process = started;
             rpc = connection;
             startedWith = settings;
+            reportedMissingFor = null;
             return connection;
         }
 
-        private void Stop()
+        private string? ReportMissingOnce(SnipperSettings settings)
         {
-            documentVersions.Clear();
-            startedWith = null;
+            if (settings.Equals(reportedMissingFor))
+            {
+                return null;
+            }
+            reportedMissingFor = settings;
+            return "snipper-lsp.exe was not found: set its path in Tools > Options > Snipper.";
+        }
+
+        private static bool IsConnectionFailure(Exception exception) =>
+            exception is ConnectionLostException
+            || exception is ObjectDisposedException
+            || exception is IOException
+            || exception is Win32Exception;
+
+        private static void KillQuietly(Process target)
+        {
             try
             {
-                rpc?.Dispose();
-                if (process != null && !process.HasExited)
+                if (!target.HasExited)
                 {
-                    process.Kill();
+                    target.Kill();
                 }
             }
-            catch (Exception exception) when (exception is InvalidOperationException || exception is System.ComponentModel.Win32Exception)
+            catch (Exception exception) when (exception is InvalidOperationException || exception is Win32Exception)
             {
             }
-            process?.Dispose();
-            rpc = null;
-            process = null;
         }
     }
 }

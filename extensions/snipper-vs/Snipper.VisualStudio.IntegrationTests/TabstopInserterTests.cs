@@ -48,6 +48,17 @@ public class TabstopInserterTests
         Assert.Equal(7, expansion.LastInsertionPoint.iEndIndex);
     }
 
+    [Fact]
+    public void InsertSpecificSnippet_WithSpan_ReplacesThatSpan()
+    {
+        var expansion = new CapturingExpansion();
+        var replaced = new TextSpan { iStartLine = 2, iStartIndex = 4, iEndLine = 2, iEndIndex = 13 };
+
+        TabstopInserter.InsertSpecificSnippet(expansion, replaced, "users.FirstOrDefault()");
+
+        Assert.Equal(replaced, expansion.LastInsertionPoint);
+    }
+
     /// <summary>
     /// The parsed snippet node round-trips the generated VS snippet XML, including the
     /// declared literal from the LSP placeholder and the $end$ final-caret marker.

@@ -23,15 +23,19 @@ public class LspCompletionTests
             Assert.Equal("public ${1:C}()", completion.NewText);
             Assert.Equal(3, completion.StartLine);
             Assert.Equal(8, completion.StartCharacter);
+            Assert.Equal(3, completion.EndLine);
+            Assert.Equal(12, completion.EndCharacter);
         }
     }
 
     [Fact]
-    public void FromResult_SkipsItemsWithoutTextEditOrWithNegativePosition()
+    public void FromResult_SkipsItemsWithoutTextEditOrWithAnInvalidRange()
     {
         var result = JToken.Parse(
             "[{\"label\":\"plain\"}," +
-            "{\"label\":\"negative\",\"textEdit\":{\"range\":{\"start\":{\"line\":-1,\"character\":0}},\"newText\":\"x\"}}," +
+            "{\"label\":\"negative\",\"textEdit\":{\"range\":{\"start\":{\"line\":-1,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":\"x\"}}," +
+            "{\"label\":\"reversed\",\"textEdit\":{\"range\":{\"start\":{\"line\":2,\"character\":5},\"end\":{\"line\":2,\"character\":1}},\"newText\":\"x\"}}," +
+            "{\"label\":\"no end\",\"textEdit\":{\"range\":{\"start\":{\"line\":2,\"character\":5}},\"newText\":\"x\"}}," +
             Item + "]");
 
         var completion = Assert.Single(LspCompletion.FromResult(result));
