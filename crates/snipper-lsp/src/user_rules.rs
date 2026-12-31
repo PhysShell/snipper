@@ -29,8 +29,11 @@ impl UserPackCache {
         let fingerprint = fingerprint(folder);
         let changed = self.fingerprint.as_ref() != Some(&fingerprint);
         if changed {
-            self.loaded = load_packs(&fingerprint);
-            self.fingerprint = Some(fingerprint);
+            let (loaded, read_failed) = load_packs(&fingerprint);
+            self.loaded = loaded;
+            // A pack that could not be read (for example, locked while being saved) is tried
+            // again on the next call: its size and time will not change once it is readable.
+            self.fingerprint = if read_failed { None } else { Some(fingerprint) };
         }
         (&self.loaded, changed)
     }
@@ -58,20 +61,27 @@ fn fingerprint(folder: &Path) -> Fingerprint {
     packs
 }
 
-fn load_packs(fingerprint: &Fingerprint) -> LoadedPacks {
+/// Reads every pack; the flag is set when a pack could not be read at all.
+fn load_packs(fingerprint: &Fingerprint) -> (LoadedPacks, bool) {
     let mut loaded = LoadedPacks::default();
+    let mut read_failed = false;
     for (path, _, _) in fingerprint {
-        let parsed = std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| parse_rule_pack(&raw).map_err(|e| e.to_string()));
-        match parsed {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                read_failed = true;
+                loaded.problems.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        match parse_rule_pack(&raw) {
             Ok(rules) => loaded.rules.extend(rules),
             Err(problem) => loaded
                 .problems
                 .push(format!("{}: {problem}", path.display())),
         }
     }
-    loaded
+    (loaded, read_failed)
 }
 
 #[cfg(test)]
@@ -127,6 +137,33 @@ mod tests {
 
         assert!(changed);
         assert_eq!(loaded.rules[0].trigger, "cwl");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rereads_a_pack_that_was_locked_while_unchanged() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let folder = scratch_folder("locked");
+        let pack = folder.join("mine.toml");
+        std::fs::write(&pack, PACK).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&pack)
+            .unwrap();
+        let mut cache = UserPackCache::default();
+        let (locked, _) = cache.refresh(&folder);
+        assert!(locked.rules.is_empty());
+        assert_eq!(locked.problems.len(), 1);
+        drop(lock);
+
+        let (loaded, changed) = cache.refresh(&folder);
+
+        assert!(changed);
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.problems, Vec::<String>::new());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
