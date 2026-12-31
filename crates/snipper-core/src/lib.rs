@@ -343,7 +343,8 @@ fn substitute_variable(body: &str, variable: &str, text: &str) -> String {
         let before = &rest[..at];
         let number_start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         let field_number = &before[number_start..];
-        let field_before = !field_number.is_empty() && before[..number_start].ends_with('$');
+        let field_before =
+            !field_number.is_empty() && is_unescaped_dollar_at_end(&before[..number_start]);
         if text_starts_with_digit && field_before {
             result.push_str(&before[..number_start]);
             result.push('{');
@@ -357,6 +358,15 @@ fn substitute_variable(body: &str, variable: &str, text: &str) -> String {
     }
     result.push_str(rest);
     result
+}
+
+/// Whether `text` ends with a `$` that is not escaped by a backslash (`\$` is literal, `\\$` is not).
+fn is_unescaped_dollar_at_end(text: &str) -> bool {
+    let Some(before_dollar) = text.strip_suffix('$') else {
+        return false;
+    };
+    let backslashes = before_dollar.len() - before_dollar.trim_end_matches('\\').len();
+    backslashes % 2 == 0
 }
 
 /// Escapes source text for an LSP snippet body, so a `$` in the receiver stays literal.
@@ -641,6 +651,14 @@ mod tests {
 
         assert_eq!(candidates[0].edit.new_text, "(${0}42)");
         assert_eq!(snippet_to_plain_text(&candidates[0].edit.new_text), "(42)");
+        assert_eq!(
+            substitute_variable("(\\$1$selection)", "$selection", "42"),
+            "(\\$142)"
+        );
+        assert_eq!(
+            substitute_variable("(\\\\$1$selection)", "$selection", "42"),
+            "(\\\\${1}42)"
+        );
     }
 
     fn postfix_ctx(receiver: &str, trigger: &str) -> PostfixContext {
