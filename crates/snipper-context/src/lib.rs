@@ -244,6 +244,11 @@ static TYPESCRIPT_RULES: LanguageRules = LanguageRules {
     bare_dot_scope_kinds: &["statement_block"],
     decl_name_rules: &[
         DeclNameRule {
+            parent_kind: "catch_clause",
+            field_name: Some("parameter"),
+            node_kinds: &["identifier"],
+        },
+        DeclNameRule {
             parent_kind: "function_declaration",
             field_name: Some("name"),
             node_kinds: &["identifier"],
@@ -551,7 +556,18 @@ fn is_in_declared_name(node: tree_sitter::Node<'_>, rules: &LanguageRules) -> bo
         let is_name_field = parent
             .child_by_field_name("name")
             .is_some_and(|name| name == current);
-        let is_type = parent.kind().starts_with("type_") || parent.kind().ends_with("_type");
+        // Only contexts that hold nothing but types: an array size or an asserted value is code.
+        let is_type = matches!(
+            parent.kind(),
+            "literal_type"
+                | "type_annotation"
+                | "type_alias_declaration"
+                | "type_arguments"
+                | "type_argument_list"
+                | "type_parameters"
+                | "type_parameter_list"
+                | "type_query"
+        );
         if is_name_field || is_type || is_declaration_name(current, rules) {
             return true;
         }
@@ -840,6 +856,10 @@ mod tests {
             ("class C { void M() { a.b(). } }", "a.b()"),
             ("class C { void M() { users.\n Save(); } }", "users"),
             ("class C { void M() { this. } }", "this"),
+            (
+                "class C { void M() { var a = new int[users. ]; } }",
+                "users",
+            ),
         ] {
             let offset = source.find(". ").or_else(|| source.find(".\n")).unwrap() + 1;
             let classified = backend.classify(source, offset).unwrap();
@@ -872,6 +892,7 @@ mod tests {
             ("function f() { users.‸ }", "users"),
             ("function f() { const out = [1, 2].‸; }", "[1, 2]"),
             ("function f() { const a = undefined.‸; }", "undefined"),
+            ("function f() { return <number>(users.‸); }", "users"),
         ] {
             let (source, offset) = caret(marked);
             let postfix = backend.classify(&source, offset).unwrap().postfix;
@@ -937,6 +958,8 @@ mod tests {
             "namespace Outer { export namespace N.‸ {} }",
             "namespace Outer { export namespace N.M.‸ {} }",
             "function f() { type A = undefined.‸; }",
+            "function f() { try { } catch (err.‸) { } }",
+            "function f() { let a: Array<users.‸> = []; }",
         ] {
             let (source, offset) = caret(marked);
             assert_eq!(
