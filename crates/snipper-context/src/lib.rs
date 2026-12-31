@@ -494,7 +494,7 @@ fn extract_bare_dot_context(
     if dot.kind() != "." || dot.end_byte() != offset {
         return None;
     }
-    if member_name_follows(source, dot) || !is_inside_any(dot, rules.bare_dot_scope_kinds) {
+    if member_name_follows(source, dot, rules) || !is_inside_any(dot, rules.bare_dot_scope_kinds) {
         return None;
     }
     // Some grammars put a trailing dot alone in an ERROR node after the receiver.
@@ -504,7 +504,7 @@ fn extract_bare_dot_context(
     let before_dot = dot
         .prev_sibling()
         .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))?;
-    let receiver_node = expression_ending(before_dot, rules)?;
+    let receiver_node = expression_ending(before_dot)?;
     let receiver = source.get(receiver_node.byte_range())?.to_owned();
     Some(PostfixContext {
         receiver,
@@ -517,19 +517,14 @@ fn extract_bare_dot_context(
     })
 }
 
-/// The expression that ends where `node` ends: `node` itself, or its last named descendant
-/// when `node` is an unfinished statement or declaration (`var d = users` → `users`).
-/// `None` when anything, such as `;`, follows that expression inside `node`.
+/// The expression that ends where `node` ends: `node` itself, or the last named descendant
+/// that ends there when `node` is not an expression (`var d = users` → `users`,
+/// `Foo(users` → `users`). `None` when anything, such as `;` or `}`, follows the last
+/// expression inside `node`, or when the expression is a declared name (`int value`).
 #[cfg(feature = "backend-treesitter")]
-fn expression_ending<'tree>(
-    node: tree_sitter::Node<'tree>,
-    rules: &LanguageRules,
-) -> Option<tree_sitter::Node<'tree>> {
-    let is_container = |kind: &str| {
-        kind.ends_with("statement") || kind.ends_with("declaration") || kind.ends_with("declarator")
-    };
+fn expression_ending(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     let mut current = node;
-    while is_container(current.kind()) {
+    while !is_expression_kind(current.kind()) {
         let last_index = u32::try_from(current.named_child_count().checked_sub(1)?).ok()?;
         let last = current.named_child(last_index)?;
         if last.end_byte() != node.end_byte() {
@@ -537,15 +532,32 @@ fn expression_ending<'tree>(
         }
         current = last;
     }
-    let is_receiver = current.is_named() && !rules.comment_node_kinds.contains(&current.kind());
-    is_receiver.then_some(current)
+    let is_declared_name = current
+        .parent()
+        .and_then(|parent| parent.child_by_field_name("name"))
+        .is_some_and(|name| name == current);
+    (!is_declared_name).then_some(current)
+}
+
+/// Node kinds that are expressions in the C# and TypeScript grammars.
+#[cfg(feature = "backend-treesitter")]
+fn is_expression_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier" | "this" | "base" | "string" | "number" | "template_string"
+    ) || kind.ends_with("_expression")
+        || kind.ends_with("_literal")
 }
 
 /// Whether a member name already follows the dot on its line (`users.|tod`, `users.| tod`):
 /// replacing up to the caret would leave it behind.
 #[cfg(feature = "backend-treesitter")]
-fn member_name_follows(source: &str, dot: tree_sitter::Node<'_>) -> bool {
-    let Some(next) = dot.next_named_sibling() else {
+fn member_name_follows(source: &str, dot: tree_sitter::Node<'_>, rules: &LanguageRules) -> bool {
+    let mut next = dot.next_named_sibling();
+    while let Some(comment) = next.filter(|node| rules.comment_node_kinds.contains(&node.kind())) {
+        next = comment.next_named_sibling();
+    }
+    let Some(next) = next else {
         return false;
     };
     if next.is_missing() {
@@ -794,6 +806,7 @@ mod tests {
             ("class C { void M() { var d = users. } }", "users"),
             ("class C { void M() { a.b(). } }", "a.b()"),
             ("class C { void M() { users.\n Save(); } }", "users"),
+            ("class C { void M() { this. } }", "this"),
         ] {
             let offset = source.find(". ").or_else(|| source.find(".\n")).unwrap() + 1;
             let classified = backend.classify(source, offset).unwrap();
@@ -846,6 +859,8 @@ mod tests {
             "class C { void M() { users.‸Select<int>(); } }",
             "class C { void M() { Save(); .‸ } }",
             "class C { void M() { var x = 1; .‸ } }",
+            "class C { void M() { if (ok) { Save(); } .‸; } }",
+            "class C { void M() { int value.‸; } }",
         ] {
             let (source, offset) = caret(marked);
             let classified = backend.classify(&source, offset).unwrap();
@@ -860,6 +875,7 @@ mod tests {
         for marked in [
             "class C { void M() { Foo(users.‸); } }",
             "class C { void M() { var x = users.‸; } }",
+            "class C { void M() { users.‸ // later\n Save(); } }",
         ] {
             let (source, offset) = caret(marked);
             let postfix = backend.classify(&source, offset).unwrap().postfix;
@@ -875,8 +891,17 @@ mod tests {
     #[test]
     fn typescript_dot_after_a_statement_is_not_a_postfix_site() {
         let backend = TreeSitterBackend::typescript();
-        let (source, offset) = caret("function f() { const result = 1; .‸ }");
-        assert_eq!(backend.classify(&source, offset).unwrap().postfix, None);
+        for marked in [
+            "function f() { const result = 1; .‸ }",
+            "namespace Outer { export namespace N.‸ {} }",
+        ] {
+            let (source, offset) = caret(marked);
+            assert_eq!(
+                backend.classify(&source, offset).unwrap().postfix,
+                None,
+                "{marked}"
+            );
+        }
     }
 
     /// The source without its caret marker `‸`, and the byte offset of the marker.
