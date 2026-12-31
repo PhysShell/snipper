@@ -61,5 +61,7 @@
     <Compile Include="..\Snipper.VisualStudio\SnipperLog.cs" Link="src\SnipperLog.cs" />
     <Compile Include="..\Snipper.VisualStudio\SnipperSettings.cs" Link="src\SnipperSettings.cs" />
     <Compile Include="..\Snipper.VisualStudio\LspCompletion.cs" Link="src\LspCompletion.cs" />
+    <Compile Include="..\Snipper.VisualStudio\SnipperMenuCommands.cs" Link="src\SnipperMenuCommands.cs" />
+    <Compile Include="..\Generated\SnipperCommands.cs" Link="src\Generated\SnipperCommands.cs" />
   </ItemGroup>
 </Project>

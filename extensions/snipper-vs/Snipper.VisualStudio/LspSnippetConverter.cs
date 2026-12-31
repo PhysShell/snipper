@@ -37,6 +37,16 @@ namespace Snipper.VisualStudio
             return text.Replace("\n", "\n" + indent);
         }
 
+        public static string LeadingWhitespace(string lineText)
+        {
+            var length = 0;
+            while (length < lineText.Length && char.IsWhiteSpace(lineText[length]))
+            {
+                length++;
+            }
+            return lineText.Substring(0, length);
+        }
+
         // One pass over the LSP snippet syntax this converter supports: \$, ${N:label}, ${N}, $N and a lone $.
         private static readonly Regex SnippetTokenRegex =
             new(@"\\\$|\$\{(\d+):([^}]*)\}|\$\{(\d+)\}|\$(\d+)|\$", RegexOptions.Compiled);

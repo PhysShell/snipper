@@ -11,6 +11,7 @@ namespace Snipper.VisualStudio
 {
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
     [ProvideOptionPage(typeof(SnipperOptionsPage), "Snipper", "General", 0, 0, true)]
+    [ProvideMenuResource("Menus.ctmenu", 1)]
 #if DEBUG
     [ProvideAutoLoad(VSConstants.UICONTEXT.ShellInitialized_string, PackageAutoLoadFlags.BackgroundLoad)]
 #endif
@@ -31,6 +32,7 @@ namespace Snipper.VisualStudio
                 SnipperLog.Initialize(output);
             }
             Instance = this;
+            await SnipperMenuCommands.InitializeAsync(this);
         }
 
         private SnipperOptionsPage? options;

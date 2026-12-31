@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+
+  <Commands package="guidSnipperPackage">
+    <Menus>
+      <Menu guid="guidSnipperCommandSet" id="SnipperMenu" priority="0x0100" type="Menu">
+        <Parent guid="guidSnipperCommandSet" id="ExtensionsMenuGroup" />
+        <Strings>
+          <ButtonText>Snipper</ButtonText>
+          <CommandName>Snipper</CommandName>
+        </Strings>
+      </Menu>
+    </Menus>
+
+    <Groups>
+      <Group guid="guidSnipperCommandSet" id="ExtensionsMenuGroup" priority="0x0600">
+        <Parent guid="guidVsMainMenu" id="IDM_VS_MENU_EXTENSIONS" />
+      </Group>
+      <Group guid="guidSnipperCommandSet" id="SnippetCommandsGroup" priority="0x0100">
+        <Parent guid="guidSnipperCommandSet" id="SnipperMenu" />
+      </Group>
+      <Group guid="guidSnipperCommandSet" id="UserSnippetsGroup" priority="0x0200">
+        <Parent guid="guidSnipperCommandSet" id="SnipperMenu" />
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidSnipperCommandSet" id="ScaffoldConstructor" priority="0x0100" type="Button">
+        <Parent guid="guidSnipperCommandSet" id="SnippetCommandsGroup" />
+        <Strings>
+          <ButtonText>Scaffold constructor</ButtonText>
+          <CanonicalName>.Snipper.ScaffoldConstructor</CanonicalName>
+        </Strings>
+      </Button>
+      <Button guid="guidSnipperCommandSet" id="ScaffoldProperty" priority="0x0200" type="Button">
+        <Parent guid="guidSnipperCommandSet" id="SnippetCommandsGroup" />
+        <Strings>
+          <ButtonText>Scaffold property</ButtonText>
+          <CanonicalName>.Snipper.ScaffoldProperty</CanonicalName>
+        </Strings>
+      </Button>
+      <Button guid="guidSnipperCommandSet" id="ImplementInterface" priority="0x0300" type="Button">
+        <Parent guid="guidSnipperCommandSet" id="SnippetCommandsGroup" />
+        <Strings>
+          <ButtonText>Implement interface stub</ButtonText>
+          <CanonicalName>.Snipper.ImplementInterface</CanonicalName>
+        </Strings>
+      </Button>
+      <Button guid="guidSnipperCommandSet" id="RunCommand" priority="0x0400" type="Button">
+        <Parent guid="guidSnipperCommandSet" id="SnippetCommandsGroup" />
+        <CommandFlag>AllowParams</CommandFlag>
+        <Strings>
+          <ButtonText>Run command snippet</ButtonText>
+          <CanonicalName>.Snipper.RunCommand</CanonicalName>
+        </Strings>
+      </Button>
+      <Button guid="guidSnipperCommandSet" id="OpenUserSnippets" priority="0x0100" type="Button">
+        <Parent guid="guidSnipperCommandSet" id="UserSnippetsGroup" />
+        <Strings>
+          <ButtonText>Edit user snippets</ButtonText>
+          <CanonicalName>.Snipper.EditUserSnippets</CanonicalName>
+        </Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+
+  <Symbols>
+    <GuidSymbol name="guidVsMainMenu" value="{d309f791-903f-11d0-9efc-00a0c911004f}">
+      <IDSymbol name="IDM_VS_MENU_EXTENSIONS" value="0x0091" />
+    </GuidSymbol>
+    <GuidSymbol name="guidSnipperPackage" value="{a1b2c3d4-e5f6-7890-abcd-ef1234567890}" />
+    <GuidSymbol name="guidSnipperCommandSet" value="{3c0f6d2e-8b1a-4f57-9e2d-6a4b1c7e9f30}">
+      <IDSymbol name="SnipperMenu" value="0x1000" />
+      <IDSymbol name="ExtensionsMenuGroup" value="0x1100" />
+      <IDSymbol name="SnippetCommandsGroup" value="0x1101" />
+      <IDSymbol name="UserSnippetsGroup" value="0x1102" />
+      <IDSymbol name="ScaffoldConstructor" value="0x0100" />
+      <IDSymbol name="ScaffoldProperty" value="0x0101" />
+      <IDSymbol name="ImplementInterface" value="0x0102" />
+      <IDSymbol name="RunCommand" value="0x0103" />
+      <IDSymbol name="OpenUserSnippets" value="0x0104" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

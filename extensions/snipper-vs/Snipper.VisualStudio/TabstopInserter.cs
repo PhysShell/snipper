@@ -30,7 +30,13 @@ namespace Snipper.VisualStudio
                 return;
 
             view.GetCaretPos(out var line, out var col);
-            InsertSpecificSnippet(expansion, line, col, lspBody);
+            var indent = string.Empty;
+            if (ErrorHandler.Succeeded(buffer.GetLengthOfLine(line, out var length))
+                && ErrorHandler.Succeeded(buffer.GetLineText(line, 0, line, length, out var lineText)))
+            {
+                indent = LspSnippetConverter.LeadingWhitespace(lineText);
+            }
+            InsertSpecificSnippet(expansion, line, col, LspSnippetConverter.IndentContinuationLines(lspBody, indent));
         }
 
         /// <summary>

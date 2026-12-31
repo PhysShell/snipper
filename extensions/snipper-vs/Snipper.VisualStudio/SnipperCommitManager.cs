@@ -65,22 +65,12 @@ namespace Snipper.VisualStudio
             var afterDelete = buffer.Delete(new Span(start, end - start));
             var insertAt = edit.Start.GetPoint(afterDelete);
             var line = afterDelete.GetLineFromPosition(insertAt.Position);
-            var snippet = LspSnippetConverter.IndentContinuationLines(edit.NewText, LeadingWhitespace(line.GetText()));
+            var snippet = LspSnippetConverter.IndentContinuationLines(edit.NewText, LspSnippetConverter.LeadingWhitespace(line.GetText()));
             if (!TabstopInserter.InsertSpecificSnippet(expansion, line.LineNumber, insertAt.Position - line.Start.Position, snippet))
             {
                 buffer.Insert(insertAt.Position, LspSnippetConverter.ToPlainText(snippet));
             }
             return CommitResult.Handled;
-        }
-
-        private static string LeadingWhitespace(string lineText)
-        {
-            var length = 0;
-            while (length < lineText.Length && char.IsWhiteSpace(lineText[length]))
-            {
-                length++;
-            }
-            return lineText.Substring(0, length);
         }
     }
 }

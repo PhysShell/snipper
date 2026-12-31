@@ -21,6 +21,7 @@ namespace Snipper.VisualStudio
             Stream serverOutput,
             Stream serverInput,
             string commandId,
+            string? userSnippetsDir,
             CancellationToken cancellationToken)
         {
             var handler = new HeaderDelimitedMessageHandler(
@@ -30,7 +31,7 @@ namespace Snipper.VisualStudio
 
             await rpc.InvokeWithParameterObjectAsync<object>(
                 "initialize",
-                new { processId = (int?)null, capabilities = new { } },
+                new { processId = (int?)null, capabilities = new { }, initializationOptions = new { userSnippetsDir } },
                 cancellationToken);
             await rpc.NotifyWithParameterObjectAsync("initialized", new { });
 
