@@ -30,6 +30,8 @@ namespace Snipper.VisualStudio
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
         private SnipperSettings? startedWith;
         private SnipperSettings? reportedMissingFor;
+        private Task? abandonedRequest;
+        private DateTime abandonedAt;
 
         /// <summary>
         /// Sends the whole document and asks for completion at a zero-based line and UTF-16 column.
@@ -42,6 +44,11 @@ namespace Snipper.VisualStudio
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                if (abandonedRequest is { IsCompleted: false } && DateTime.UtcNow - abandonedAt > RequestTimeout)
+                {
+                    problem = "snipper-lsp did not answer a cancelled request in time; it was restarted.";
+                    Stop();
+                }
                 var connection = await EnsureStartedAsync(settings).ConfigureAwait(false);
                 if (connection is null)
                 {
@@ -52,11 +59,22 @@ namespace Snipper.VisualStudio
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     deadline.CancelAfter(RequestTimeout);
                     await SendDocumentAsync(connection, uri, text).WithCancellation(deadline.Token).ConfigureAwait(false);
-                    // WithCancellation: a request already sent may otherwise wait for an answer that never comes.
-                    result = await connection.InvokeWithParameterObjectAsync<JToken?>(
+                    var request = connection.InvokeWithParameterObjectAsync<JToken?>(
                         "textDocument/completion",
                         new { textDocument = new { uri }, position = new { line, character } },
-                        deadline.Token).WithCancellation(deadline.Token).ConfigureAwait(false);
+                        deadline.Token);
+                    try
+                    {
+                        // WithCancellation: a request already sent may otherwise wait for an answer that never comes.
+                        result = await request.WithCancellation(deadline.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // The editor gave up; a server that never answers is caught by the next request.
+                        abandonedRequest = request;
+                        abandonedAt = DateTime.UtcNow;
+                        throw;
+                    }
                 }
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -132,6 +150,7 @@ namespace Snipper.VisualStudio
         {
             documentVersions.Clear();
             startedWith = null;
+            abandonedRequest = null;
             JsonRpc? stoppedConnection;
             Process? stoppedProcess;
             lock (lifetimeLock)

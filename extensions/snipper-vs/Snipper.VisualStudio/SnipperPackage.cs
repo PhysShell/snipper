@@ -84,8 +84,10 @@ namespace Snipper.VisualStudio
             if (textView is null)
                 return null;
 
-            var caret = textView.Caret.Position.BufferPosition;
-            return new CaretTarget(view, caret.Snapshot.TextBuffer, caret.Snapshot.CreateTrackingPoint(caret, PointTrackingMode.Negative));
+            var caret = textView.Caret.Position.VirtualBufferPosition;
+            var position = caret.Position;
+            var tracking = position.Snapshot.CreateTrackingPoint(position, PointTrackingMode.Negative);
+            return new CaretTarget(view, position.Snapshot.TextBuffer, tracking, caret.VirtualSpaces);
         }
 
         protected override void Dispose(bool disposing)
