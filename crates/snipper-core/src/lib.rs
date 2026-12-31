@@ -225,13 +225,57 @@ pub fn built_in_typescript_surround_rules() -> Vec<Rule> {
 }
 
 fn load_rules(raw: &str) -> Vec<Rule> {
+    parse_rule_pack(raw).expect("built-in rule pack is valid")
+}
+
+/// Error returned by [`parse_rule_pack`] for a rule pack that cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid rule pack: {message}")]
+pub struct RulePackError {
+    message: String,
+}
+
+/// Parses a rule pack in the TOML format of `snippets/**/*.toml`.
+///
+/// Used for user rule packs, which are untrusted input: a pack that is not
+/// valid TOML, does not match the rule schema, or has a rule with an empty
+/// trigger is rejected as a whole.
+///
+/// # Errors
+///
+/// Returns [`RulePackError`] describing the first problem found.
+pub fn parse_rule_pack(raw: &str) -> Result<Vec<Rule>, RulePackError> {
     #[derive(serde::Deserialize)]
     struct Pack {
+        #[serde(default)]
         rules: Vec<Rule>,
     }
-    toml::from_str::<Pack>(raw)
-        .expect("built-in rule pack is valid TOML")
-        .rules
+    let pack = toml::from_str::<Pack>(raw).map_err(|e| RulePackError {
+        message: e.to_string(),
+    })?;
+    if let Some(index) = pack.rules.iter().position(|r| r.trigger.trim().is_empty()) {
+        return Err(RulePackError {
+            message: format!("rule {} has an empty trigger", index + 1),
+        });
+    }
+    Ok(pack.rules)
+}
+
+/// Combines user rules with built-in rules.
+///
+/// User rules come first. A built-in rule is dropped when a user rule has the
+/// same kind and the same trigger (case-insensitive), so a user can replace a
+/// built-in template without getting both.
+#[must_use]
+pub fn merge_rules(user: Vec<Rule>, built_in: Vec<Rule>) -> Vec<Rule> {
+    let overridden = |rule: &Rule| {
+        user.iter()
+            .any(|u| u.kind == rule.kind && u.trigger.eq_ignore_ascii_case(&rule.trigger))
+    };
+    let kept: Vec<Rule> = built_in.into_iter().filter(|r| !overridden(r)).collect();
+    let mut merged = user;
+    merged.extend(kept);
+    merged
 }
 
 /// Match `postfix.trigger` (case-insensitive prefix) against `rules`.
@@ -684,6 +728,62 @@ mod tests {
     fn find_command_ignores_non_command_rules() {
         let rules = vec![postfix_rule("fod", "$receiver.FirstOrDefault()")];
         assert!(find_command("fod", &rules).is_none());
+    }
+
+    #[test]
+    fn parse_rule_pack_reads_user_rules() {
+        let rules = parse_rule_pack(
+            "[[rules]]\ntype = \"prefix\"\ntrigger = \"cw\"\nlabel = \"Console.WriteLine\"\nbody = \"Console.WriteLine($0);\"\n",
+        )
+        .expect("valid pack");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].kind, RuleKind::Prefix);
+        assert_eq!(rules[0].trigger, "cw");
+        assert_eq!(rules[0].body, "Console.WriteLine($0);");
+    }
+
+    #[test]
+    fn parse_rule_pack_accepts_empty_file() {
+        assert!(parse_rule_pack("").expect("empty pack").is_empty());
+    }
+
+    #[test]
+    fn parse_rule_pack_rejects_invalid_toml() {
+        assert!(parse_rule_pack("[[rules]\ntrigger = ").is_err());
+    }
+
+    #[test]
+    fn parse_rule_pack_rejects_missing_body() {
+        assert!(parse_rule_pack("[[rules]]\ntrigger = \"x\"\nlabel = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn parse_rule_pack_rejects_empty_trigger() {
+        let error = parse_rule_pack(
+            "[[rules]]\ntrigger = \"ok\"\nlabel = \"a\"\nbody = \"a\"\n\n[[rules]]\ntrigger = \" \"\nlabel = \"b\"\nbody = \"b\"\n",
+        )
+        .expect_err("empty trigger is rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid rule pack: rule 2 has an empty trigger"
+        );
+    }
+
+    #[test]
+    fn merge_rules_puts_user_first_and_replaces_same_trigger() {
+        let mut user_if = command_rule("IF", "user body");
+        user_if.kind = RuleKind::Prefix;
+        let mut built_in_if = command_rule("if", "built-in body");
+        built_in_if.kind = RuleKind::Prefix;
+        let mut built_in_for = command_rule("for", "for body");
+        built_in_for.kind = RuleKind::Prefix;
+        let mut postfix_if = command_rule("if", "postfix body");
+        postfix_if.kind = RuleKind::Postfix;
+
+        let merged = merge_rules(vec![user_if], vec![built_in_if, built_in_for, postfix_if]);
+
+        let bodies: Vec<&str> = merged.iter().map(|r| r.body.as_str()).collect();
+        assert_eq!(bodies, vec!["user body", "for body", "postfix body"]);
     }
 
     #[test]

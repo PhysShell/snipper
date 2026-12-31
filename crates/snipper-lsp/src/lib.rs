@@ -6,7 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+mod user_rules;
+
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use snippercontext::{Backend as _, LexicalClass, TreeSitterBackend};
@@ -14,7 +17,7 @@ use snippercore::{
     built_in_csharp_command_rules, built_in_csharp_postfix_rules, built_in_csharp_prefix_rules,
     built_in_csharp_surround_rules, built_in_typescript_postfix_rules,
     built_in_typescript_prefix_rules, built_in_typescript_surround_rules, find_command,
-    match_postfix, match_prefix, match_surround, RuleKind, SurroundContext,
+    match_postfix, match_prefix, match_surround, merge_rules, Rule, RuleKind, SurroundContext,
 };
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -30,6 +33,7 @@ use tower_lsp::lsp_types::{
     TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit as LspTextEdit, Url, WorkspaceEdit,
 };
 use tower_lsp::{Client, LanguageServer};
+use user_rules::UserPackCache;
 
 #[derive(Debug)]
 struct DocumentState {
@@ -60,6 +64,9 @@ pub struct SnipperLsp {
     docs: Arc<RwLock<HashMap<Url, DocumentState>>>,
     /// Roslyn sidecar state; `None` when the sidecar is not running or has crashed.
     sidecar: Arc<Mutex<Option<SidecarState>>>,
+    /// Folder with the user's rule packs, one subfolder per language; `None` when not configured.
+    user_folder: Arc<RwLock<Option<PathBuf>>>,
+    user_packs: Arc<Mutex<HashMap<&'static str, UserPackCache>>>,
 }
 
 impl std::fmt::Debug for SnipperLsp {
@@ -76,17 +83,123 @@ impl SnipperLsp {
             client,
             docs: Arc::new(RwLock::new(HashMap::new())),
             sidecar: Arc::new(Mutex::new(None)),
+            user_folder: Arc::new(RwLock::new(None)),
+            user_packs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+
+    /// Built-in rules for `language` with the user's rules for it on top (see [`merge_rules`]).
+    ///
+    /// User packs are re-read when a file in the language folder changes; a pack that
+    /// cannot be used is skipped and reported to the client once per change.
+    async fn rules_for(&self, language: Language) -> Vec<Rule> {
+        let built_in = language.built_in_rules();
+        let Some(folder) = self.user_folder.read().await.clone() else {
+            return built_in;
+        };
+        let language_folder = folder.join(language.folder());
+        let (user, report) = refresh_user_packs(
+            &mut *self.user_packs.lock().await,
+            language,
+            &language_folder,
+        );
+        if let Some((count, problems)) = report {
+            self.client
+                .log_message(
+                    MessageType::INFO,
+                    format!("{count} user rules from {}", language_folder.display()),
+                )
+                .await;
+            for problem in problems {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!("skipped user rule pack {problem}"),
+                    )
+                    .await;
+            }
+        }
+        merge_rules(user, built_in)
+    }
+}
+
+/// The user rules of one language and, when they were re-read, their count and problems.
+fn refresh_user_packs(
+    caches: &mut HashMap<&'static str, UserPackCache>,
+    language: Language,
+    language_folder: &std::path::Path,
+) -> (Vec<Rule>, Option<(usize, Vec<String>)>) {
+    let cache = caches.entry(language.folder()).or_default();
+    let (loaded, changed) = cache.refresh(language_folder);
+    let report = changed.then(|| (loaded.rules.len(), loaded.problems.clone()));
+    (loaded.rules.clone(), report)
+}
+
+/// A language with built-in rules; its user packs live in the subfolder [`Language::folder`].
+#[derive(Debug, Clone, Copy)]
+enum Language {
+    CSharp,
+    TypeScript,
+}
+
+impl Language {
+    fn from_id(language_id: &str) -> Option<Self> {
+        match language_id {
+            "csharp" | "cs" => Some(Self::CSharp),
+            "typescript" | "ts" | "typescriptreact" | "tsx" => Some(Self::TypeScript),
+            _ => None,
+        }
+    }
+
+    const fn folder(self) -> &'static str {
+        match self {
+            Self::CSharp => "csharp",
+            Self::TypeScript => "typescript",
+        }
+    }
+
+    fn backend(self) -> TreeSitterBackend {
+        match self {
+            Self::CSharp => TreeSitterBackend::csharp(),
+            Self::TypeScript => TreeSitterBackend::typescript(),
+        }
+    }
+
+    fn built_in_rules(self) -> Vec<Rule> {
+        let mut rules = match self {
+            Self::CSharp => built_in_csharp_postfix_rules(),
+            Self::TypeScript => built_in_typescript_postfix_rules(),
+        };
+        match self {
+            Self::CSharp => {
+                rules.extend(built_in_csharp_prefix_rules());
+                rules.extend(built_in_csharp_surround_rules());
+                rules.extend(built_in_csharp_command_rules());
+            }
+            Self::TypeScript => {
+                rules.extend(built_in_typescript_prefix_rules());
+                rules.extend(built_in_typescript_surround_rules());
+            }
+        }
+        rules
+    }
+}
+
+/// Settings the client passes in `initializationOptions`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializationOptions {
+    /// Folder with the user's rule packs; `SNIPPER_USER_SNIPPETS` is used when absent.
+    user_snippets_dir: Option<PathBuf>,
 }
 
 /// Try to locate the Roslyn sidecar executable.
 ///
 /// Checks the `SNIPPER_ROSLYN` environment variable first; returns `None` when
 /// neither the env var is set nor a known default path exists.
-fn find_sidecar_executable() -> Option<std::path::PathBuf> {
+fn find_sidecar_executable() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("SNIPPER_ROSLYN") {
-        let p = std::path::PathBuf::from(&path);
+        let p = PathBuf::from(&path);
         if p.exists() {
             return Some(p);
         }
@@ -175,8 +288,21 @@ async fn query_receiver_type(
 
 #[tower_lsp::async_trait]
 impl LanguageServer for SnipperLsp {
-    async fn initialize(&self, _params: InitializeParams) -> Result<InitializeResult> {
-        let commands: Vec<String> = built_in_csharp_command_rules()
+    async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let options: InitializationOptions = params
+            .initialization_options
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        let user_folder = options.user_snippets_dir.or_else(|| {
+            std::env::var_os("SNIPPER_USER_SNIPPETS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        *self.user_folder.write().await = user_folder;
+
+        let commands: Vec<String> = self
+            .rules_for(Language::CSharp)
+            .await
             .into_iter()
             .filter(|r| r.kind == RuleKind::Command)
             .map(|r| format!("snipper.{}", r.trigger))
@@ -252,7 +378,7 @@ impl LanguageServer for SnipperLsp {
         &self,
         params: ExecuteCommandParams,
     ) -> Result<Option<serde_json::Value>> {
-        let command_rules = built_in_csharp_command_rules();
+        let command_rules = self.rules_for(Language::CSharp).await;
         let Some(suffix) = params.command.strip_prefix("snipper.") else {
             return Ok(None);
         };
@@ -283,11 +409,15 @@ impl LanguageServer for SnipperLsp {
 
         let byte_offset = lsp_pos_to_byte(&text, lsp_pos);
 
-        let Some((lexical, postfix_ctx, prefix_ctx, postfix_rules, prefix_rules)) =
-            classify_for_expansion(&text, &language_id, byte_offset)
-        else {
+        let Some(language) = Language::from_id(&language_id) else {
             return Ok(Some(CompletionResponse::Array(vec![])));
         };
+        let Ok(classified) = language.backend().classify(&text, byte_offset) else {
+            return Ok(Some(CompletionResponse::Array(vec![])));
+        };
+        let (lexical, postfix_ctx, prefix_ctx) =
+            (classified.lexical, classified.postfix, classified.prefix);
+        let rules = self.rules_for(language).await;
 
         let candidates = match lexical {
             LexicalClass::CodeAfterDot => {
@@ -295,17 +425,17 @@ impl LanguageServer for SnipperLsp {
                     return Ok(Some(CompletionResponse::Array(vec![])));
                 };
                 // Enrich postfix context with Roslyn receiver-type data (C# only).
-                if matches!(language_id.as_str(), "csharp" | "cs") {
+                if matches!(language, Language::CSharp) {
                     postfix.receiver_type =
                         query_receiver_type(&self.sidecar, &text, byte_offset).await;
                 }
-                match_postfix(&postfix, &postfix_rules)
+                match_postfix(&postfix, &rules)
             }
             LexicalClass::CodeBareIdentifier => {
                 let Some(prefix) = prefix_ctx else {
                     return Ok(Some(CompletionResponse::Array(vec![])));
                 };
-                match_prefix(&prefix, &prefix_rules)
+                match_prefix(&prefix, &rules)
             }
             _ => vec![],
         };
@@ -336,17 +466,10 @@ impl LanguageServer for SnipperLsp {
             return Ok(Some(vec![]));
         };
 
-        let (backend, surround_rules) = match language_id.as_str() {
-            "csharp" | "cs" => (
-                TreeSitterBackend::csharp(),
-                built_in_csharp_surround_rules(),
-            ),
-            "typescript" | "ts" | "typescriptreact" | "tsx" => (
-                TreeSitterBackend::typescript(),
-                built_in_typescript_surround_rules(),
-            ),
-            _ => return Ok(Some(vec![])),
+        let Some(language) = Language::from_id(&language_id) else {
+            return Ok(Some(vec![]));
         };
+        let backend = language.backend();
 
         // Prime directive: classify one byte into the selection.
         let start_byte = lsp_pos_to_byte(&text, selection.start);
@@ -367,6 +490,7 @@ impl LanguageServer for SnipperLsp {
             range: core_range_from_lsp(selection),
         };
 
+        let surround_rules = self.rules_for(language).await;
         let actions = match_surround(&ctx, &surround_rules)
             .into_iter()
             .map(|c| {
@@ -388,44 +512,6 @@ impl LanguageServer for SnipperLsp {
 
         Ok(Some(actions))
     }
-}
-
-type ClassifyResult = Option<(
-    LexicalClass,
-    Option<snippercore::PostfixContext>,
-    Option<snippercore::PrefixContext>,
-    Vec<snippercore::Rule>,
-    Vec<snippercore::Rule>,
-)>;
-
-/// Classify the cursor site and return the rule packs for the language.
-///
-/// Returns `None` when the language is unsupported or the CST parse fails.
-/// The [`LexicalClass`] drives which context and rule pack the caller should use.
-fn classify_for_expansion(source: &str, language_id: &str, byte_offset: usize) -> ClassifyResult {
-    let (backend, postfix_rules, prefix_rules) = match language_id {
-        "csharp" | "cs" => (
-            TreeSitterBackend::csharp(),
-            built_in_csharp_postfix_rules(),
-            built_in_csharp_prefix_rules(),
-        ),
-        "typescript" | "ts" | "typescriptreact" | "tsx" => (
-            TreeSitterBackend::typescript(),
-            built_in_typescript_postfix_rules(),
-            built_in_typescript_prefix_rules(),
-        ),
-        _ => return None,
-    };
-    let Ok(classified) = backend.classify(source, byte_offset) else {
-        return None;
-    };
-    Some((
-        classified.lexical,
-        classified.postfix,
-        classified.prefix,
-        postfix_rules,
-        prefix_rules,
-    ))
 }
 
 fn to_completion_item(candidate: snippercore::Candidate) -> CompletionItem {
