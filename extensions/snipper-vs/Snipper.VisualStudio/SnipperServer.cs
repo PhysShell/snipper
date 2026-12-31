@@ -70,9 +70,13 @@ namespace Snipper.VisualStudio
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
-                        // The editor gave up; a server that never answers is caught by the next request.
-                        abandonedRequest = request;
-                        abandonedAt = DateTime.UtcNow;
+                        // The editor gave up; a server that never answers is caught by a later request.
+                        // The oldest unanswered request is kept, so new cancellations do not hide it.
+                        if (abandonedRequest is null || abandonedRequest.IsCompleted)
+                        {
+                            abandonedRequest = request;
+                            abandonedAt = DateTime.UtcNow;
+                        }
                         throw;
                     }
                 }

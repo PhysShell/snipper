@@ -30,7 +30,10 @@ namespace Snipper.VisualStudio
             {
                 // shortcut: fills virtual space with spaces even where the editor indents with tabs; use IEditorOperations if that matters.
                 var filled = buffer.Insert(point.Position, new string(' ', virtualSpaces));
-                point = new SnapshotPoint(filled, point.Position + virtualSpaces);
+                if (filled != point.Snapshot)
+                {
+                    point = new SnapshotPoint(filled, point.Position + virtualSpaces);
+                }
             }
             var line = point.GetContainingLine();
             await TabstopInserter.InsertAsync(view, line.LineNumber, point.Position - line.Start.Position, lspBody);
