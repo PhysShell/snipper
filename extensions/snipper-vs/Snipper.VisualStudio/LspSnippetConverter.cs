@@ -9,24 +9,23 @@ namespace Snipper.VisualStudio
 {
     internal static class LspSnippetConverter
     {
-        // Matches ${1:label} — numbered placeholders with labels
-        private static readonly Regex PlaceholderRegex =
-            new(@"\$\{(\d+):([^}]+)\}", RegexOptions.Compiled);
-
-        // Matches $0 — final cursor position
-        private static readonly Regex FinalCursorRegex =
-            new(@"\$0", RegexOptions.Compiled);
-
-        private static readonly Regex TabstopReferenceRegex =
-            new(@"\$\d+", RegexOptions.Compiled);
-
         public static string ToPlainText(string lspBody)
         {
-            var body = PlaceholderRegex.Replace(lspBody, m => m.Groups[2].Value);
-            body = FinalCursorRegex.Replace(body, string.Empty);
-            return TabstopReferenceRegex.Replace(body, string.Empty);
+            var parsed = Parse(lspBody);
+            var sb = new StringBuilder();
+            foreach (var token in parsed.Tokens)
+            {
+                if (token.Kind == TokenKind.Literal)
+                {
+                    sb.Append(token.Text);
+                }
+                else if (token.Kind == TokenKind.Field)
+                {
+                    sb.Append(parsed.Defaults[token.Text]);
+                }
+            }
+            return sb.ToString();
         }
-
         /// <summary>Starts every line after the first with <paramref name="indent"/>, so a multi-line body lines up with the line it is inserted into.</summary>
         public static string IndentContinuationLines(string text, string indent)
         {
@@ -47,57 +46,60 @@ namespace Snipper.VisualStudio
             return lineText.Substring(0, length);
         }
 
-        // One pass over the LSP snippet syntax this converter supports: \$, ${N:label}, ${N}, $N and a lone $.
+        // The LSP snippet syntax this converter supports: \\, \$, \}, ${N:label}, ${N}, $N; any other $ is literal.
         private static readonly Regex SnippetTokenRegex =
-            new(@"\\\$|\$\{(\d+):([^}]*)\}|\$\{(\d+)\}|\$(\d+)|\$", RegexOptions.Compiled);
+            new(@"\\([\\$}])|\$\{(\d+):((?:\\.|[^\\}])*)\}|\$\{(\d+)\}|\$(\d+)", RegexOptions.Compiled);
+
+        private static readonly Regex LabelEscapeRegex = new(@"\\(.)", RegexOptions.Compiled);
 
         private static readonly char[] DelimiterCandidates = { '$', '~', '`', '§', '¤', '\u2063' };
 
+        private static readonly string[] ReservedIds = { "end", "selected" };
+
         /// <summary>
         /// Converts an LSP snippet body to a VS XML snippet document. Fields are declared in
-        /// tab order (first occurrence); a field number used again mirrors the first one.
+        /// tab order (first occurrence); a field number used again mirrors the first one, and
+        /// its default is the first label given for that number anywhere in the body.
         /// When the body has a literal <c>$</c>, another delimiter is declared for the fields.
         /// </summary>
         public static string ToVsSnippetXml(string lspBody, string title = "Snipper")
         {
+            var parsed = Parse(lspBody);
             var fieldIds = new Dictionary<string, string>();
+            var taken = new HashSet<string>(ReservedIds, StringComparer.OrdinalIgnoreCase);
             var ordered = new List<(string id, string label)>();
-            var parts = new List<(bool isField, string text)>();
-
-            var position = 0;
-            foreach (Match match in SnippetTokenRegex.Matches(lspBody))
+            foreach (var token in parsed.Tokens.Where(t => t.Kind == TokenKind.Field))
             {
-                parts.Add((false, lspBody.Substring(position, match.Index - position)));
-                position = match.Index + match.Length;
-
-                var number = match.Groups[1].Success ? match.Groups[1].Value
-                    : match.Groups[3].Success ? match.Groups[3].Value
-                    : match.Groups[4].Value;
-                if (number.Length == 0)
+                var number = token.Text;
+                if (fieldIds.ContainsKey(number))
                 {
-                    parts.Add((false, "$"));
                     continue;
                 }
-                if (number == "0")
-                {
-                    parts.Add((true, "end"));
-                    continue;
-                }
-                if (!fieldIds.TryGetValue(number, out var id))
-                {
-                    var label = match.Groups[2].Success ? match.Groups[2].Value : string.Empty;
-                    id = UniqueId(SanitizeId(label, number), number, fieldIds.Values);
-                    fieldIds[number] = id;
-                    ordered.Add((id, label));
-                }
-                parts.Add((true, id));
+                var label = parsed.Defaults[number];
+                var id = UniqueId(SanitizeId(label, number), number, taken);
+                taken.Add(id);
+                fieldIds[number] = id;
+                ordered.Add((id, label));
             }
-            parts.Add((false, lspBody.Substring(position)));
 
-            var literalText = string.Concat(parts.Where(p => !p.isField).Select(p => p.text));
-            var delimiter = DelimiterCandidates.First(c => literalText.IndexOf(c) < 0);
-            var body = string.Concat(parts.Select(p => p.isField ? delimiter + p.text + delimiter : p.text));
-
+            var literalText = string.Concat(parsed.Tokens.Where(t => t.Kind == TokenKind.Literal).Select(t => t.Text));
+            var delimiter = ChooseDelimiter(literalText);
+            var body = new StringBuilder();
+            foreach (var token in parsed.Tokens)
+            {
+                switch (token.Kind)
+                {
+                    case TokenKind.Literal:
+                        body.Append(token.Text);
+                        break;
+                    case TokenKind.Field:
+                        body.Append(delimiter).Append(fieldIds[token.Text]).Append(delimiter);
+                        break;
+                    default:
+                        body.Append(delimiter).Append("end").Append(delimiter);
+                        break;
+                }
+            }
             var sb = new StringBuilder();
             sb.AppendLine("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
             sb.AppendLine("<CodeSnippets xmlns=\"http://schemas.microsoft.com/VisualStudio/2005/CodeSnippet\">");
@@ -123,7 +125,7 @@ namespace Snipper.VisualStudio
 
             var delimiterAttribute = delimiter == '$' ? string.Empty : $" Delimiter=\"{delimiter}\"";
             sb.Append($"      <Code Language=\"CSharp\"{delimiterAttribute}><![CDATA[");
-            sb.Append(body.Replace("]]>", "]]]]><![CDATA[>"));
+            sb.Append(body.ToString().Replace("]]>", "]]]]><![CDATA[>"));
             sb.AppendLine("]]></Code>");
             sb.AppendLine("    </Snippet>");
             sb.AppendLine("  </CodeSnippet>");
@@ -132,9 +134,109 @@ namespace Snipper.VisualStudio
             return sb.ToString();
         }
 
-        private static string UniqueId(string id, string number, IEnumerable<string> taken)
+        private static string UniqueId(string id, string number, ISet<string> taken)
         {
-            return taken.Contains(id) ? id + number : id;
+            if (!taken.Contains(id))
+            {
+                return id;
+            }
+            var candidate = id + number;
+            var suffix = 2;
+            while (taken.Contains(candidate))
+            {
+                candidate = id + number + "_" + suffix;
+                suffix++;
+            }
+            return candidate;
+        }
+
+        private static char ChooseDelimiter(string literalText)
+        {
+            foreach (var candidate in DelimiterCandidates)
+            {
+                if (literalText.IndexOf(candidate) < 0)
+                {
+                    return candidate;
+                }
+            }
+            for (var candidate = '\uE000'; candidate <= '\uF8FF'; candidate++)
+            {
+                if (literalText.IndexOf(candidate) < 0)
+                {
+                    return candidate;
+                }
+            }
+            throw new ArgumentException("The snippet uses every private-use character, so no field delimiter is left.", nameof(literalText));
+        }
+
+        private enum TokenKind
+        {
+            Literal,
+            Field,
+            End,
+        }
+
+        /// <summary>A literal text, a field (Text is its number) or the final caret position.</summary>
+        private readonly struct Token
+        {
+            public Token(TokenKind kind, string text)
+            {
+                Kind = kind;
+                Text = text;
+            }
+
+            public TokenKind Kind { get; }
+
+            public string Text { get; }
+        }
+
+        private sealed class ParsedSnippet
+        {
+            public List<Token> Tokens { get; } = new List<Token>();
+
+            /// <summary>Default text per field number: the first non-empty label given for it.</summary>
+            public Dictionary<string, string> Defaults { get; } = new Dictionary<string, string>();
+        }
+
+        private static ParsedSnippet Parse(string lspBody)
+        {
+            var parsed = new ParsedSnippet();
+            var position = 0;
+            foreach (Match match in SnippetTokenRegex.Matches(lspBody))
+            {
+                AddLiteral(parsed, lspBody.Substring(position, match.Index - position));
+                position = match.Index + match.Length;
+
+                if (match.Groups[1].Success)
+                {
+                    AddLiteral(parsed, match.Groups[1].Value);
+                    continue;
+                }
+                var number = match.Groups[2].Success ? match.Groups[2].Value
+                    : match.Groups[4].Success ? match.Groups[4].Value
+                    : match.Groups[5].Value;
+                if (number == "0")
+                {
+                    parsed.Tokens.Add(new Token(TokenKind.End, string.Empty));
+                    continue;
+                }
+                var label = match.Groups[3].Success ? LabelEscapeRegex.Replace(match.Groups[3].Value, "$1") : string.Empty;
+                if (!parsed.Defaults.TryGetValue(number, out var known) || (known.Length == 0 && label.Length > 0))
+                {
+                    parsed.Defaults[number] = label;
+                }
+                parsed.Tokens.Add(new Token(TokenKind.Field, number));
+            }
+            AddLiteral(parsed, lspBody.Substring(position));
+            return parsed;
+        }
+
+        private static void AddLiteral(ParsedSnippet parsed, string text)
+        {
+            if (text.Length > 0)
+            {
+                parsed.Tokens.Add(new Token(TokenKind.Literal, text));
+            }
         }
         private static string SanitizeId(string label, string fallbackNum)
         {

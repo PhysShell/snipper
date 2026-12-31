@@ -136,4 +136,57 @@ public class LspSnippetConverterTests
         Assert.Equal("$x$ = $x2$;", CodeOf(xml));
         Assert.Equal(2, Regex.Matches(xml, "<Literal>").Count);
     }
+
+    [Fact]
+    public void ReservedIds_NotUsedForFields()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("for (${1:end}; ${2:Selected}) {$0}");
+
+        Assert.Equal("for ($end1$; $Selected2$) {$end$}", CodeOf(xml));
+    }
+
+    [Fact]
+    public void SuffixedId_DoesNotCollideWithAnotherLabel()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("${1:x2} ${3:x} ${2:x}");
+
+        Assert.Equal("$x2$ $x$ $x2_2$", CodeOf(xml));
+        Assert.Equal(3, Regex.Matches(xml, "<Literal>").Count);
+    }
+
+    [Fact]
+    public void LaterLabel_IsTheDefaultOfAnEarlierBareReference()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("$1 = ${1:value};");
+
+        Assert.Equal("$value$ = $value$;", CodeOf(xml));
+        Assert.Contains("<Default>value</Default>", xml);
+    }
+
+    [Fact]
+    public void EscapedBackslashAndBrace_AreLiteral()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("@\"\\\\$1\" ${2:a\\}b}");
+
+        Assert.Equal("@\"\\$field1$\" $ab$", CodeOf(xml));
+        Assert.Contains("<Default>a}b</Default>", xml);
+    }
+
+    [Fact]
+    public void EveryUsualDelimiterInText_StillConverts()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("\\$ ~ ` § ¤ \u2063 ${1:name}");
+
+        var delimiter = DelimiterOf(xml);
+        Assert.DoesNotContain(delimiter, "$~`§¤\u2063");
+        Assert.Equal($"$ ~ ` § ¤ \u2063 {delimiter}name{delimiter}", CodeOf(xml));
+    }
+
+    [Fact]
+    public void PlainText_MatchesTheSnippetText()
+    {
+        var text = LspSnippetConverter.ToPlainText("var price = \"\\$5\"; Call($1, ${1:value}, ${2});$0");
+
+        Assert.Equal("var price = \"$5\"; Call(value, value, );", text);
+    }
 }
