@@ -30,8 +30,7 @@ namespace Snipper.VisualStudio
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
         private SnipperSettings? startedWith;
         private SnipperSettings? reportedMissingFor;
-        private Task? abandonedRequest;
-        private DateTime abandonedAt;
+        private readonly List<(Task Request, DateTime CancelledAt)> abandonedRequests = new List<(Task Request, DateTime CancelledAt)>();
 
         /// <summary>
         /// Sends the whole document and asks for completion at a zero-based line and UTF-16 column.
@@ -44,7 +43,10 @@ namespace Snipper.VisualStudio
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (abandonedRequest is { IsCompleted: false } && DateTime.UtcNow - abandonedAt > RequestTimeout)
+                abandonedRequests.RemoveAll(abandoned => abandoned.Request.IsCompleted);
+                var unansweredTooLong = abandonedRequests.Count > 0
+                    && DateTime.UtcNow - abandonedRequests[0].CancelledAt > RequestTimeout;
+                if (unansweredTooLong)
                 {
                     problem = "snipper-lsp did not answer a cancelled request in time; it was restarted.";
                     Stop();
@@ -71,12 +73,7 @@ namespace Snipper.VisualStudio
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         // The editor gave up; a server that never answers is caught by a later request.
-                        // The oldest unanswered request is kept, so new cancellations do not hide it.
-                        if (abandonedRequest is null || abandonedRequest.IsCompleted)
-                        {
-                            abandonedRequest = request;
-                            abandonedAt = DateTime.UtcNow;
-                        }
+                        abandonedRequests.Add((request, DateTime.UtcNow));
                         throw;
                     }
                 }
@@ -154,7 +151,7 @@ namespace Snipper.VisualStudio
         {
             documentVersions.Clear();
             startedWith = null;
-            abandonedRequest = null;
+            abandonedRequests.Clear();
             JsonRpc? stoppedConnection;
             Process? stoppedProcess;
             lock (lifetimeLock)
