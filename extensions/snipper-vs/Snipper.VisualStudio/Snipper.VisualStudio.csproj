@@ -119,7 +119,7 @@
     </ItemGroup>
   </Target>
 
-  <Target Name="EnsureVsixIntermediateOutputPath" BeforeTargets="DetokenizeVsixManifestFile;GenerateFileManifest">
+  <Target Name="EnsureVsixIntermediateOutputPath" BeforeTargets="MergeCtoResource;DetokenizeVsixManifestFile;GenerateFileManifest">
     <MakeDir Directories="$(VsixIntermediateOutputPath)" />
   </Target>
 
