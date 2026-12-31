@@ -50,7 +50,7 @@ namespace Snipper.VisualStudio
         private static readonly Regex SnippetTokenRegex =
             new(@"\\([\\$}])|\$\{(\d+):((?:\\.|[^\\}])*)\}|\$\{(\d+)\}|\$(\d+)", RegexOptions.Compiled);
 
-        private static readonly Regex LabelEscapeRegex = new(@"\\(.)", RegexOptions.Compiled);
+        private static readonly Regex LabelEscapeRegex = new(@"\\([\\$}])", RegexOptions.Compiled);
 
         private static readonly char[] DelimiterCandidates = { '$', '~', '`', '§', '¤', '\u2063' };
 

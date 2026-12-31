@@ -35,6 +35,7 @@ public class LspCompletionTests
             "[{\"label\":\"plain\"}," +
             "{\"label\":\"negative\",\"textEdit\":{\"range\":{\"start\":{\"line\":-1,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":\"x\"}}," +
             "{\"label\":\"reversed\",\"textEdit\":{\"range\":{\"start\":{\"line\":2,\"character\":5},\"end\":{\"line\":2,\"character\":1}},\"newText\":\"x\"}}," +
+            "{\"label\":\"negative end\",\"textEdit\":{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1,\"character\":-1}},\"newText\":\"x\"}}," +
             "{\"label\":\"no end\",\"textEdit\":{\"range\":{\"start\":{\"line\":2,\"character\":5}},\"newText\":\"x\"}}," +
             Item + "]");
 

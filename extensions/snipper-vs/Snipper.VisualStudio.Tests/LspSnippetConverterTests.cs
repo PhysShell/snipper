@@ -173,6 +173,15 @@ public class LspSnippetConverterTests
     }
 
     [Fact]
+    public void OtherBackslashesInADefault_AreKept()
+    {
+        var body = "${1:C:\\Temp\\new} ${2:@\"\\d+\"}";
+
+        Assert.Equal("C:\\Temp\\new @\"\\d+\"", LspSnippetConverter.ToPlainText(body));
+        Assert.Contains("<Default>C:\\Temp\\new</Default>", LspSnippetConverter.ToVsSnippetXml(body));
+    }
+
+    [Fact]
     public void EveryUsualDelimiterInText_StillConverts()
     {
         var xml = LspSnippetConverter.ToVsSnippetXml("\\$ ~ ` § ¤ \u2063 ${1:name}");

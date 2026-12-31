@@ -55,7 +55,7 @@ namespace Snipper.VisualStudio
                 {
                     continue;
                 }
-                if (line < 0 || character < 0 || endLine < line || (endLine == line && endCharacter < character))
+                if (line < 0 || character < 0 || endCharacter < 0 || endLine < line || (endLine == line && endCharacter < character))
                 {
                     continue;
                 }
