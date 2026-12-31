@@ -103,6 +103,9 @@ struct LanguageRules {
     postfix_receiver_field: &'static str,
     /// Rules for recognising declaration-name sites.
     decl_name_rules: &'static [DeclNameRule],
+    /// Ancestors that make a dot with nothing after it an expression site;
+    /// elsewhere (namespaces, usings, base lists, member names) it is not.
+    bare_dot_scope_kinds: &'static [&'static str],
 }
 
 // C# language rules (tree-sitter-c-sharp grammar)
@@ -121,6 +124,7 @@ static CSHARP_RULES: LanguageRules = LanguageRules {
     postfix_trigger_field: "name",
     postfix_trigger_kinds: &["identifier"],
     postfix_receiver_field: "expression",
+    bare_dot_scope_kinds: &["block"],
     decl_name_rules: &[
         // type_parameter: the identifier IS the type param — no field check.
         DeclNameRule {
@@ -237,7 +241,13 @@ static TYPESCRIPT_RULES: LanguageRules = LanguageRules {
     postfix_trigger_field: "property",
     postfix_trigger_kinds: &["property_identifier"],
     postfix_receiver_field: "object",
+    bare_dot_scope_kinds: &["statement_block"],
     decl_name_rules: &[
+        DeclNameRule {
+            parent_kind: "catch_clause",
+            field_name: Some("parameter"),
+            node_kinds: &["identifier"],
+        },
         DeclNameRule {
             parent_kind: "function_declaration",
             field_name: Some("name"),
@@ -428,6 +438,14 @@ fn classify_at(
         };
     }
 
+    if let Some(postfix) = extract_bare_dot_context(source, node, offset, rules) {
+        return ClassifiedContext {
+            lexical: LexicalClass::CodeAfterDot,
+            postfix: Some(postfix),
+            prefix: None,
+        };
+    }
+
     // Text-based prefix extraction: if the characters immediately before the
     // cursor form an identifier-like word (letter/underscore start), this is a
     // prefix trigger site.  We do this after all CST prime-directive checks so
@@ -466,6 +484,149 @@ fn extract_postfix_context(
         range: Range { start, end },
         receiver_type: None,
     })
+}
+
+/// Postfix context for a cursor right after a dot with nothing typed yet (`users.|`),
+/// so an editor that asks once per completion session gets every postfix rule
+/// and filters them while the trigger is typed. The trigger is empty.
+#[cfg(feature = "backend-treesitter")]
+fn extract_bare_dot_context(
+    source: &str,
+    dot: tree_sitter::Node<'_>,
+    offset: usize,
+    rules: &LanguageRules,
+) -> Option<PostfixContext> {
+    if dot.kind() != "." || dot.end_byte() != offset {
+        return None;
+    }
+    if member_name_follows(source, dot, rules) || !is_inside_any(dot, rules.bare_dot_scope_kinds) {
+        return None;
+    }
+    // Some grammars put a trailing dot alone in an ERROR node after the receiver.
+    let lone_in_error = dot
+        .parent()
+        .filter(|parent| parent.is_error() && parent.child_count() == 1);
+    let before_dot = dot
+        .prev_sibling()
+        .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))?;
+    let receiver_node = expression_ending(before_dot)?;
+    if receiver_node.kind() == "declaration_expression" || is_in_declared_name(receiver_node, rules)
+    {
+        return None;
+    }
+    let receiver = source.get(receiver_node.byte_range())?.to_owned();
+    Some(PostfixContext {
+        receiver,
+        trigger: String::new(),
+        range: Range {
+            start: byte_to_position(source, receiver_node.start_byte()),
+            end: byte_to_position(source, offset),
+        },
+        receiver_type: None,
+    })
+}
+
+/// The expression that ends where `node` ends: `node` itself, or the last named descendant
+/// that ends there when `node` is not an expression (`var d = users` → `users`,
+/// `Foo(users` → `users`). `None` when anything, such as `;` or `}`, follows the last
+/// expression inside `node`.
+#[cfg(feature = "backend-treesitter")]
+fn expression_ending(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut current = node;
+    while !is_expression_kind(current.kind()) {
+        let last_index = u32::try_from(current.named_child_count().checked_sub(1)?).ok()?;
+        let last = current.named_child(last_index)?;
+        if last.end_byte() != node.end_byte() {
+            return None;
+        }
+        current = last;
+    }
+    Some(current)
+}
+
+/// Whether `node` is, or is part of, a name being declared (`int value`, `foreach (var item`,
+/// `namespace N.M`) or a type (`type A = undefined`), looking up to the enclosing body.
+#[cfg(feature = "backend-treesitter")]
+fn is_in_declared_name(node: tree_sitter::Node<'_>, rules: &LanguageRules) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if rules.bare_dot_scope_kinds.contains(&parent.kind()) {
+            return false;
+        }
+        let is_name_field = parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name == current);
+        // Only contexts that hold nothing but types: an array size or an asserted value is code.
+        let is_type = matches!(
+            parent.kind(),
+            "literal_type"
+                | "type_annotation"
+                | "type_alias_declaration"
+                | "type_arguments"
+                | "type_argument_list"
+                | "type_parameters"
+                | "type_parameter_list"
+                | "type_query"
+        );
+        if is_name_field || is_type || is_declaration_name(current, rules) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Node kinds that are expressions in the C# and TypeScript grammars.
+#[cfg(feature = "backend-treesitter")]
+fn is_expression_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "this"
+            | "base"
+            | "string"
+            | "number"
+            | "template_string"
+            | "array"
+            | "object"
+            | "regex"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+    ) || kind.ends_with("_expression")
+        || kind.ends_with("_literal")
+}
+
+/// Whether a member name already follows the dot on its line (`users.|tod`, `users.| tod`):
+/// replacing up to the caret would leave it behind.
+#[cfg(feature = "backend-treesitter")]
+fn member_name_follows(source: &str, dot: tree_sitter::Node<'_>, rules: &LanguageRules) -> bool {
+    let mut next = dot.next_named_sibling();
+    while let Some(comment) = next.filter(|node| rules.comment_node_kinds.contains(&node.kind())) {
+        next = comment.next_named_sibling();
+    }
+    let Some(next) = next else {
+        return false;
+    };
+    if next.is_missing() {
+        return false;
+    }
+    source
+        .get(dot.end_byte()..next.start_byte())
+        .is_some_and(|between| !between.contains('\n'))
+}
+
+#[cfg(feature = "backend-treesitter")]
+fn is_inside_any(node: tree_sitter::Node<'_>, kinds: &[&str]) -> bool {
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        if kinds.contains(&ancestor.kind()) {
+            return true;
+        }
+        current = ancestor.parent();
+    }
+    false
 }
 
 /// Extract [`PrefixContext`] from the word immediately before `offset` in `source`.
@@ -683,6 +844,136 @@ mod tests {
             .expect("CodeAfterDot must have PostfixContext");
         assert_eq!(postfix.receiver, "users");
         assert_eq!(postfix.trigger, "fod");
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_cursor_right_after_dot_is_a_postfix_site_with_empty_trigger() {
+        let backend = TreeSitterBackend::csharp();
+        for (source, receiver) in [
+            ("class C { void M() { users. } }", "users"),
+            ("class C { void M() { var d = users. } }", "users"),
+            ("class C { void M() { a.b(). } }", "a.b()"),
+            ("class C { void M() { users.\n Save(); } }", "users"),
+            ("class C { void M() { this. } }", "this"),
+            (
+                "class C { void M() { var a = new int[users. ]; } }",
+                "users",
+            ),
+        ] {
+            let offset = source.find(". ").or_else(|| source.find(".\n")).unwrap() + 1;
+            let classified = backend.classify(source, offset).unwrap();
+            assert_eq!(classified.lexical, LexicalClass::CodeAfterDot, "{source}");
+            let postfix = classified
+                .postfix
+                .expect("CodeAfterDot must have PostfixContext");
+            assert_eq!(postfix.receiver, receiver, "{source}");
+            assert_eq!(postfix.trigger, "", "{source}");
+            assert_eq!(postfix.range.end.character as usize, offset, "{source}");
+        }
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_dot_in_string_or_comment_is_not_a_postfix_site() {
+        let backend = TreeSitterBackend::csharp();
+        for source in ["var s = \"users. \";", "// users. "] {
+            let offset = source.find('.').unwrap() + 1;
+            let classified = backend.classify(source, offset).unwrap();
+            assert_ne!(classified.lexical, LexicalClass::CodeAfterDot, "{source}");
+        }
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn typescript_cursor_right_after_dot_is_a_postfix_site_with_empty_trigger() {
+        let backend = TreeSitterBackend::typescript();
+        for (marked, receiver) in [
+            ("function f() { users.‸ }", "users"),
+            ("function f() { const out = [1, 2].‸; }", "[1, 2]"),
+            ("function f() { const a = undefined.‸; }", "undefined"),
+            ("function f() { return <number>(users.‸); }", "users"),
+        ] {
+            let (source, offset) = caret(marked);
+            let postfix = backend.classify(&source, offset).unwrap().postfix;
+            assert_eq!(
+                postfix.map(|p| (p.receiver, p.trigger)),
+                Some((receiver.to_owned(), String::new())),
+                "{marked}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_dot_outside_an_expression_is_not_a_postfix_site() {
+        let backend = TreeSitterBackend::csharp();
+        for marked in [
+            "namespace MyApp.‸ ",
+            "using System.‸ ",
+            "class Foo : System.‸ { }",
+            "class C : IFoo { void IFoo.‸Run() { } }",
+            "class C { void M() { users /* note */ .‸ } }",
+            "class C { void M() { users.‸tod } }",
+            "class C { void M() { users.‸ tod } }",
+            "class C { void M() { users.‸Select<int>(); } }",
+            "class C { void M() { Save(); .‸ } }",
+            "class C { void M() { var x = 1; .‸ } }",
+            "class C { void M() { if (ok) { Save(); } .‸; } }",
+            "class C { void M() { int value.‸; } }",
+            "class C { void M() { foreach (var item.‸ in users) { } } }",
+            "class C { void M() { F(out var result.‸); } }",
+        ] {
+            let (source, offset) = caret(marked);
+            let classified = backend.classify(&source, offset).unwrap();
+            assert_eq!(classified.postfix, None, "{marked}");
+        }
+    }
+
+    #[cfg(feature = "lang-csharp")]
+    #[test]
+    fn csharp_dot_before_a_closing_token_is_a_postfix_site() {
+        let backend = TreeSitterBackend::csharp();
+        for marked in [
+            "class C { void M() { Foo(users.‸); } }",
+            "class C { void M() { var x = users.‸; } }",
+            "class C { void M() { users.‸ // later\n Save(); } }",
+        ] {
+            let (source, offset) = caret(marked);
+            let postfix = backend.classify(&source, offset).unwrap().postfix;
+            assert_eq!(
+                postfix.map(|p| p.receiver),
+                Some("users".to_owned()),
+                "{marked}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn typescript_dot_after_a_statement_is_not_a_postfix_site() {
+        let backend = TreeSitterBackend::typescript();
+        for marked in [
+            "function f() { const result = 1; .‸ }",
+            "namespace Outer { export namespace N.‸ {} }",
+            "namespace Outer { export namespace N.M.‸ {} }",
+            "function f() { type A = undefined.‸; }",
+            "function f() { try { } catch (err.‸) { } }",
+            "function f() { let a: Array<users.‸> = []; }",
+        ] {
+            let (source, offset) = caret(marked);
+            assert_eq!(
+                backend.classify(&source, offset).unwrap().postfix,
+                None,
+                "{marked}"
+            );
+        }
+    }
+
+    /// The source without its caret marker `‸`, and the byte offset of the marker.
+    fn caret(marked: &str) -> (String, usize) {
+        let offset = marked.find('‸').expect("caret marker");
+        (marked.replacen('‸', "", 1), offset)
     }
 
     #[cfg(feature = "lang-csharp")]

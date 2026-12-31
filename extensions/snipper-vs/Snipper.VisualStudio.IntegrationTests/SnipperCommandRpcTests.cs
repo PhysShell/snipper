@@ -34,7 +34,7 @@ public class SnipperCommandRpcTests
         var result = await SnipperLspRpc.ExecuteCommandAsync(
             serverOutput, serverInput,
             "snipper.scaffold-constructor",
-            CancellationToken.None);
+            null, CancellationToken.None);
 
         await serverTask;
 
@@ -51,7 +51,7 @@ public class SnipperCommandRpcTests
         var result = await SnipperLspRpc.ExecuteCommandAsync(
             serverOutput, serverInput,
             "snipper.unknown-command",
-            CancellationToken.None);
+            null, CancellationToken.None);
 
         await serverTask;
 
@@ -69,7 +69,7 @@ public class SnipperCommandRpcTests
         await SnipperLspRpc.ExecuteCommandAsync(
             serverOutput, serverInput,
             "snipper.scaffold-constructor",
-            CancellationToken.None);
+            null, CancellationToken.None);
 
         await serverTask;
 

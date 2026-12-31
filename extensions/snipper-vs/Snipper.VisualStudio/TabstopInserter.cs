@@ -26,11 +26,29 @@ namespace Snipper.VisualStudio
             // not the view. If the buffer is missing or does not support expansion
             // (e.g. a non-code view), bail out cleanly without inserting anything.
             view.GetBuffer(out var buffer);
-            if (buffer is not IVsExpansion expansion)
+            if (buffer is not IVsExpansion)
                 return;
 
             view.GetCaretPos(out var line, out var col);
-            InsertSpecificSnippet(expansion, line, col, lspBody);
+            await InsertAsync(view, line, col, lspBody);
+        }
+
+        /// <summary>Insert <paramref name="lspBody"/> at a zero-based line and column with tabstop navigation active.</summary>
+        public static async Task InsertAsync(IVsTextView view, int line, int col, string lspBody)
+        {
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+            view.GetBuffer(out var buffer);
+            if (buffer is not IVsExpansion expansion)
+                return;
+
+            var indent = string.Empty;
+            if (ErrorHandler.Succeeded(buffer.GetLengthOfLine(line, out var length))
+                && ErrorHandler.Succeeded(buffer.GetLineText(line, 0, line, length, out var lineText)))
+            {
+                indent = LspSnippetConverter.LeadingWhitespace(lineText);
+            }
+            InsertSpecificSnippet(expansion, line, col, LspSnippetConverter.IndentContinuationLines(lspBody, indent));
         }
 
         /// <summary>
@@ -38,13 +56,10 @@ namespace Snipper.VisualStudio
         /// exercised in tests with only an <see cref="IVsExpansion"/> stub. Converts the
         /// LSP snippet body to VS snippet XML, parses it into an MSXML DOM node, and asks
         /// the buffer's expansion engine to insert it with tabstop navigation.
+        /// Returns false when nothing was inserted.
         /// </summary>
-        internal static void InsertSpecificSnippet(IVsExpansion expansion, int line, int col, string lspBody)
+        internal static bool InsertSpecificSnippet(IVsExpansion expansion, int line, int col, string lspBody)
         {
-            var snippetNode = ParseSnippetXml(LspSnippetConverter.ToVsSnippetXml(lspBody));
-            if (snippetNode is null)
-                return;
-
             var insertionPoint = new TextSpan
             {
                 iStartLine = line,
@@ -52,14 +67,24 @@ namespace Snipper.VisualStudio
                 iEndLine = line,
                 iEndIndex = col,
             };
+            return InsertSpecificSnippet(expansion, insertionPoint, lspBody);
+        }
 
-            expansion.InsertSpecificExpansion(
+        /// <summary>Replaces <paramref name="replaced"/> with the snippet in one edit.</summary>
+        internal static bool InsertSpecificSnippet(IVsExpansion expansion, TextSpan replaced, string lspBody)
+        {
+            var snippetNode = ParseSnippetXml(LspSnippetConverter.ToVsSnippetXml(lspBody));
+            if (snippetNode is null)
+                return false;
+
+            var result = expansion.InsertSpecificExpansion(
                 snippetNode,
-                insertionPoint,
+                replaced,
                 NullExpansionClient.Instance,
                 CSharpLanguageGuid,
                 null,
                 out _);
+            return ErrorHandler.Succeeded(result);
         }
 
         /// <summary>

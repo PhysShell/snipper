@@ -7,6 +7,14 @@ namespace Snipper.VisualStudio.Tests;
 public class LspSnippetConverterTests
 {
     [Fact]
+    public void IndentContinuationLines_IndentsEveryLineAfterTheFirst()
+    {
+        var text = LspSnippetConverter.IndentContinuationLines("public C()\n{\n\t$0\n}", "        ");
+
+        Assert.Equal("public C()\n        {\n        \t$0\n        }", text);
+    }
+
+    [Fact]
     public void SingleTabstop_ConvertedToVsId()
     {
         var xml = LspSnippetConverter.ToVsSnippetXml("public ${1:ClassName}() { }");
@@ -79,5 +87,115 @@ public class LspSnippetConverterTests
         var xml = LspSnippetConverter.ToVsSnippetXml($"${{{1}:{label}}}");
 
         Assert.Contains($"<ID>{expectedFragment}</ID>", xml);
+    }
+
+    private static string CodeOf(string xml) =>
+        Regex.Match(xml, @"<!\[CDATA\[(.*)\]\]>", RegexOptions.Singleline).Groups[1].Value;
+
+    private static string DelimiterOf(string xml)
+    {
+        var match = Regex.Match(xml, "<Code Language=\"CSharp\" Delimiter=\"(.)\"");
+        return match.Success ? match.Groups[1].Value : "$";
+    }
+
+    [Fact]
+    public void LiteralDollar_KeptWithAnotherDelimiter()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("Console.WriteLine($\"{${1:name}}\");$0");
+
+        var delimiter = DelimiterOf(xml);
+        Assert.NotEqual("$", delimiter);
+        Assert.Equal($"Console.WriteLine($\"{{{delimiter}name{delimiter}}}\");{delimiter}end{delimiter}", CodeOf(xml));
+    }
+
+    [Fact]
+    public void EscapedDollar_BecomesLiteralDollar()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("var price = \"\\$5\";");
+
+        var delimiter = DelimiterOf(xml);
+        Assert.NotEqual("$", delimiter);
+        Assert.Equal("var price = \"$5\";", CodeOf(xml));
+    }
+
+    [Fact]
+    public void BareTabstops_BecomeFields()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("Call($1, ${2});$0");
+
+        Assert.Equal("Call($field1$, $field2$);$end$", CodeOf(xml));
+        Assert.Contains("<ID>field1</ID>", xml);
+        Assert.Contains("<ID>field2</ID>", xml);
+    }
+
+    [Fact]
+    public void SameLabelOnDifferentNumbers_TwoFields()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("${1:x} = ${2:x};");
+
+        Assert.Equal("$x$ = $x2$;", CodeOf(xml));
+        Assert.Equal(2, Regex.Matches(xml, "<Literal>").Count);
+    }
+
+    [Fact]
+    public void ReservedIds_NotUsedForFields()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("for (${1:end}; ${2:Selected}) {$0}");
+
+        Assert.Equal("for ($end1$; $Selected2$) {$end$}", CodeOf(xml));
+    }
+
+    [Fact]
+    public void SuffixedId_DoesNotCollideWithAnotherLabel()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("${1:x2} ${3:x} ${2:x}");
+
+        Assert.Equal("$x2$ $x$ $x2_2$", CodeOf(xml));
+        Assert.Equal(3, Regex.Matches(xml, "<Literal>").Count);
+    }
+
+    [Fact]
+    public void LaterLabel_IsTheDefaultOfAnEarlierBareReference()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("$1 = ${1:value};");
+
+        Assert.Equal("$value$ = $value$;", CodeOf(xml));
+        Assert.Contains("<Default>value</Default>", xml);
+    }
+
+    [Fact]
+    public void EscapedBackslashAndBrace_AreLiteral()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("@\"\\\\$1\" ${2:a\\}b}");
+
+        Assert.Equal("@\"\\$field1$\" $ab$", CodeOf(xml));
+        Assert.Contains("<Default>a}b</Default>", xml);
+    }
+
+    [Fact]
+    public void OtherBackslashesInADefault_AreKept()
+    {
+        var body = "${1:C:\\Temp\\new} ${2:@\"\\d+\"}";
+
+        Assert.Equal("C:\\Temp\\new @\"\\d+\"", LspSnippetConverter.ToPlainText(body));
+        Assert.Contains("<Default>C:\\Temp\\new</Default>", LspSnippetConverter.ToVsSnippetXml(body));
+    }
+
+    [Fact]
+    public void EveryUsualDelimiterInText_StillConverts()
+    {
+        var xml = LspSnippetConverter.ToVsSnippetXml("\\$ ~ ` § ¤ \u2063 ${1:name}");
+
+        var delimiter = DelimiterOf(xml);
+        Assert.DoesNotContain(delimiter, "$~`§¤\u2063");
+        Assert.Equal($"$ ~ ` § ¤ \u2063 {delimiter}name{delimiter}", CodeOf(xml));
+    }
+
+    [Fact]
+    public void PlainText_MatchesTheSnippetText()
+    {
+        var text = LspSnippetConverter.ToPlainText("var price = \"\\$5\"; Call($1, ${1:value}, ${2});$0");
+
+        Assert.Equal("var price = \"$5\"; Call(value, value, );", text);
     }
 }

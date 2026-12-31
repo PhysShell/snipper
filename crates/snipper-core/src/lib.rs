@@ -225,13 +225,57 @@ pub fn built_in_typescript_surround_rules() -> Vec<Rule> {
 }
 
 fn load_rules(raw: &str) -> Vec<Rule> {
+    parse_rule_pack(raw).expect("built-in rule pack is valid")
+}
+
+/// Error returned by [`parse_rule_pack`] for a rule pack that cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid rule pack: {message}")]
+pub struct RulePackError {
+    message: String,
+}
+
+/// Parses a rule pack in the TOML format of `snippets/**/*.toml`.
+///
+/// Used for user rule packs, which are untrusted input: a pack that is not
+/// valid TOML, does not match the rule schema, or has a rule with an empty
+/// trigger is rejected as a whole.
+///
+/// # Errors
+///
+/// Returns [`RulePackError`] describing the first problem found.
+pub fn parse_rule_pack(raw: &str) -> Result<Vec<Rule>, RulePackError> {
     #[derive(serde::Deserialize)]
     struct Pack {
+        #[serde(default)]
         rules: Vec<Rule>,
     }
-    toml::from_str::<Pack>(raw)
-        .expect("built-in rule pack is valid TOML")
-        .rules
+    let pack = toml::from_str::<Pack>(raw).map_err(|e| RulePackError {
+        message: e.to_string(),
+    })?;
+    if let Some(index) = pack.rules.iter().position(|r| r.trigger.trim().is_empty()) {
+        return Err(RulePackError {
+            message: format!("rule {} has an empty trigger", index + 1),
+        });
+    }
+    Ok(pack.rules)
+}
+
+/// Combines user rules with built-in rules.
+///
+/// User rules come first. A built-in rule is dropped when a user rule has the
+/// same kind and the same trigger (case-insensitive), so a user can replace a
+/// built-in template without getting both.
+#[must_use]
+pub fn merge_rules(user: Vec<Rule>, built_in: Vec<Rule>) -> Vec<Rule> {
+    let overridden = |rule: &Rule| {
+        user.iter()
+            .any(|u| u.kind == rule.kind && u.trigger.eq_ignore_ascii_case(&rule.trigger))
+    };
+    let kept: Vec<Rule> = built_in.into_iter().filter(|r| !overridden(r)).collect();
+    let mut merged = user;
+    merged.extend(kept);
+    merged
 }
 
 /// Match `postfix.trigger` (case-insensitive prefix) against `rules`.
@@ -269,7 +313,7 @@ pub fn match_postfix(postfix: &PostfixContext, rules: &[Rule]) -> Vec<Candidate>
             label: rule.label.clone(),
             edit: TextEdit {
                 range: postfix.range,
-                new_text: rule.body.replace("$receiver", &postfix.receiver),
+                new_text: substitute_variable(&rule.body, "$receiver", &postfix.receiver),
             },
         };
         match (&rule.requires, type_known) {
@@ -285,6 +329,153 @@ pub fn match_postfix(postfix: &PostfixContext, rules: &[Rule]) -> Vec<Candidate>
     tier0.extend(tier1);
     tier0.extend(tier2);
     tier0
+}
+
+/// Replaces every `variable` in a snippet body with `text`, kept literal: snippet syntax in
+/// `text` is escaped, and a field right before it (`$0$selection` with `42`) is written as
+/// `${0}` so the digits of `text` do not join its number.
+fn substitute_variable(body: &str, variable: &str, text: &str) -> String {
+    let escaped = escape_snippet_text(text);
+    let text_starts_with_digit = escaped.starts_with(|c: char| c.is_ascii_digit());
+    let mut result = String::with_capacity(body.len() + escaped.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(variable) {
+        let before = &rest[..at];
+        let number_start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let field_number = &before[number_start..];
+        let field_before =
+            !field_number.is_empty() && is_unescaped_dollar_at_end(&before[..number_start]);
+        if text_starts_with_digit && field_before {
+            result.push_str(&before[..number_start]);
+            result.push('{');
+            result.push_str(field_number);
+            result.push('}');
+        } else {
+            result.push_str(before);
+        }
+        result.push_str(&escaped);
+        rest = &rest[at + variable.len()..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Whether `text` ends with a `$` that is not escaped by a backslash (`\$` is literal, `\\$` is not).
+fn is_unescaped_dollar_at_end(text: &str) -> bool {
+    let Some(before_dollar) = text.strip_suffix('$') else {
+        return false;
+    };
+    let backslashes = before_dollar.len() - before_dollar.trim_end_matches('\\').len();
+    backslashes % 2 == 0
+}
+
+/// Escapes source text for an LSP snippet body, so a `$` in the receiver stays literal.
+fn escape_snippet_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '$' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// The text an LSP snippet body inserts when its fields are left as they are.
+///
+/// Each field becomes its default (the first non-empty `${N:default}` of that number), `$0`
+/// disappears and `\\`, `\$`, `\}` become the character they escape. For edits that cannot
+/// carry fields.
+#[must_use]
+pub fn snippet_to_plain_text(body: &str) -> String {
+    let (pieces, defaults) = parse_snippet(body);
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            SnippetPiece::Text(text) => text,
+            SnippetPiece::Field(number) => defaults.get(&number).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+enum SnippetPiece {
+    Text(String),
+    Field(u32),
+}
+
+fn parse_snippet(body: &str) -> (Vec<SnippetPiece>, std::collections::HashMap<u32, String>) {
+    let chars: Vec<char> = body.chars().collect();
+    let mut pieces = Vec::new();
+    let mut defaults = std::collections::HashMap::new();
+    let mut text = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        let next = chars.get(index + 1).copied();
+        if ch == '\\' && matches!(next, Some('\\' | '$' | '}')) {
+            text.extend(next);
+            index += 2;
+            continue;
+        }
+        if ch == '$' {
+            if let Some((number, default, end)) = parse_field(&chars, index) {
+                pieces.push(SnippetPiece::Text(std::mem::take(&mut text)));
+                pieces.push(SnippetPiece::Field(number));
+                if !default.is_empty() {
+                    defaults.entry(number).or_insert(default);
+                }
+                index = end;
+                continue;
+            }
+        }
+        text.push(ch);
+        index += 1;
+    }
+    pieces.push(SnippetPiece::Text(text));
+    (pieces, defaults)
+}
+
+/// Parses `$N`, `${N}` or `${N:default}` at `start`: the number, the unescaped default
+/// and the index just past the field. `None` when no field starts there.
+fn parse_field(chars: &[char], start: usize) -> Option<(u32, String, usize)> {
+    let braced = chars.get(start + 1) == Some(&'{');
+    let digits_start = if braced { start + 2 } else { start + 1 };
+    let digits_end = chars[digits_start.min(chars.len())..]
+        .iter()
+        .position(|c| !c.is_ascii_digit())
+        .map_or(chars.len(), |offset| digits_start + offset);
+    if digits_end == digits_start {
+        return None;
+    }
+    let number: u32 = chars[digits_start..digits_end]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    if !braced {
+        return Some((number, String::new(), digits_end));
+    }
+    match chars.get(digits_end) {
+        Some('}') => Some((number, String::new(), digits_end + 1)),
+        Some(':') => {
+            let mut default = String::new();
+            let mut index = digits_end + 1;
+            while let Some(&ch) = chars.get(index) {
+                let next = chars.get(index + 1).copied();
+                if ch == '\\' && matches!(next, Some('\\' | '$' | '}')) {
+                    default.extend(next);
+                    index += 2;
+                } else if ch == '}' {
+                    return Some((number, default, index + 1));
+                } else {
+                    default.push(ch);
+                    index += 1;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Returns `true` when `rule` should be offered given `receiver_type`.
@@ -340,7 +531,7 @@ pub fn match_surround(ctx: &SurroundContext, rules: &[Rule]) -> Vec<Candidate> {
         .iter()
         .filter(|r| r.kind == RuleKind::Surround)
         .map(|r| {
-            let new_text = r.body.replace("$selection", &ctx.selected_text);
+            let new_text = substitute_variable(&r.body, "$selection", &ctx.selected_text);
             Candidate {
                 trigger: r.trigger.clone(),
                 label: r.label.clone(),
@@ -381,6 +572,94 @@ fn sort_candidates(candidates: &mut [Candidate], typed: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn snippet_to_plain_text_keeps_defaults_and_drops_fields() {
+        let cases = [
+            (
+                "if (${1:condition})\n{\n    $0\n}",
+                "if (condition)\n{\n    \n}",
+            ),
+            ("${1:a} = $1 + ${2}", "a = a + "),
+            ("$1 then ${1:late}", "late then late"),
+            ("cost \\$5 \\} \\\\ $ ${x}", "cost $5 } \\ $ ${x}"),
+            ("${1:C:\\Temp\\}}", "C:\\Temp}"),
+        ];
+        for (body, plain) in cases {
+            assert_eq!(snippet_to_plain_text(body), plain, "{body}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn match_surround_keeps_snippet_syntax_in_the_selection() {
+        let rules = vec![Rule {
+            kind: RuleKind::Surround,
+            trigger: "if".to_owned(),
+            label: "if".to_owned(),
+            body: "if (${1:x}) { $selection }".to_owned(),
+            requires: None,
+        }];
+        let ctx = SurroundContext {
+            selected_text: "Log(\"$1\");".to_owned(),
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 10,
+                },
+            },
+        };
+
+        let candidates = match_surround(&ctx, &rules);
+
+        assert_eq!(
+            snippet_to_plain_text(&candidates[0].edit.new_text),
+            "if (x) { Log(\"$1\"); }"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn match_surround_keeps_a_selection_that_starts_with_digits_after_a_field() {
+        let rules = vec![Rule {
+            kind: RuleKind::Surround,
+            trigger: "paren".to_owned(),
+            label: "paren".to_owned(),
+            body: "($0$selection)".to_owned(),
+            requires: None,
+        }];
+        let ctx = SurroundContext {
+            selected_text: "42".to_owned(),
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 2,
+                },
+            },
+        };
+
+        let candidates = match_surround(&ctx, &rules);
+
+        assert_eq!(candidates[0].edit.new_text, "(${0}42)");
+        assert_eq!(snippet_to_plain_text(&candidates[0].edit.new_text), "(42)");
+        assert_eq!(
+            substitute_variable("(\\$1$selection)", "$selection", "42"),
+            "(\\$142)"
+        );
+        assert_eq!(
+            substitute_variable("(\\\\$1$selection)", "$selection", "42"),
+            "(\\\\${1}42)"
+        );
+    }
 
     fn postfix_ctx(receiver: &str, trigger: &str) -> PostfixContext {
         PostfixContext {
@@ -475,6 +754,16 @@ mod tests {
         let candidates = match_postfix(&postfix_ctx("xs", "fo"), &rules);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].trigger, "fod");
+    }
+
+    #[test]
+    fn match_postfix_keeps_snippet_syntax_in_receiver_literal() {
+        let rules = vec![postfix_rule("var", "var ${1:_} = $receiver;")];
+        let candidates = match_postfix(&postfix_ctx(r#"Get("$1", @"\}")"#, "var"), &rules);
+        assert_eq!(
+            candidates[0].edit.new_text,
+            r#"var ${1:_} = Get("\$1", @"\\\}");"#
+        );
     }
 
     #[test]
@@ -684,6 +973,62 @@ mod tests {
     fn find_command_ignores_non_command_rules() {
         let rules = vec![postfix_rule("fod", "$receiver.FirstOrDefault()")];
         assert!(find_command("fod", &rules).is_none());
+    }
+
+    #[test]
+    fn parse_rule_pack_reads_user_rules() {
+        let rules = parse_rule_pack(
+            "[[rules]]\ntype = \"prefix\"\ntrigger = \"cw\"\nlabel = \"Console.WriteLine\"\nbody = \"Console.WriteLine($0);\"\n",
+        )
+        .expect("valid pack");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].kind, RuleKind::Prefix);
+        assert_eq!(rules[0].trigger, "cw");
+        assert_eq!(rules[0].body, "Console.WriteLine($0);");
+    }
+
+    #[test]
+    fn parse_rule_pack_accepts_empty_file() {
+        assert!(parse_rule_pack("").expect("empty pack").is_empty());
+    }
+
+    #[test]
+    fn parse_rule_pack_rejects_invalid_toml() {
+        assert!(parse_rule_pack("[[rules]\ntrigger = ").is_err());
+    }
+
+    #[test]
+    fn parse_rule_pack_rejects_missing_body() {
+        assert!(parse_rule_pack("[[rules]]\ntrigger = \"x\"\nlabel = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn parse_rule_pack_rejects_empty_trigger() {
+        let error = parse_rule_pack(
+            "[[rules]]\ntrigger = \"ok\"\nlabel = \"a\"\nbody = \"a\"\n\n[[rules]]\ntrigger = \" \"\nlabel = \"b\"\nbody = \"b\"\n",
+        )
+        .expect_err("empty trigger is rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid rule pack: rule 2 has an empty trigger"
+        );
+    }
+
+    #[test]
+    fn merge_rules_puts_user_first_and_replaces_same_trigger() {
+        let mut user_if = command_rule("IF", "user body");
+        user_if.kind = RuleKind::Prefix;
+        let mut built_in_if = command_rule("if", "built-in body");
+        built_in_if.kind = RuleKind::Prefix;
+        let mut built_in_for = command_rule("for", "for body");
+        built_in_for.kind = RuleKind::Prefix;
+        let mut postfix_if = command_rule("if", "postfix body");
+        postfix_if.kind = RuleKind::Postfix;
+
+        let merged = merge_rules(vec![user_if], vec![built_in_if, built_in_for, postfix_if]);
+
+        let bodies: Vec<&str> = merged.iter().map(|r| r.body.as_str()).collect();
+        assert_eq!(bodies, vec!["user body", "for body", "postfix body"]);
     }
 
     #[test]

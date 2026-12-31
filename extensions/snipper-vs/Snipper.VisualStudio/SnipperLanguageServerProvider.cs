@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.LanguageServer.Client;
@@ -22,7 +21,8 @@ namespace Snipper.VisualStudio
     {
         public string Name => "Snipper";
         public IEnumerable<string>? ConfigurationSections => null;
-        public object? InitializationOptions => null;
+        // Completion comes from SnipperCompletionSource; this client keeps code actions and commands.
+        public object? InitializationOptions => new { completion = false, userSnippetsDir = userSnippetsFolder };
         public IEnumerable<string>? FilesToWatch => null;
         public bool ShowNotificationOnInitializeFailed => false;
 
@@ -31,23 +31,19 @@ namespace Snipper.VisualStudio
         public event AsyncEventHandler<EventArgs>? StopAsync;
 #pragma warning restore CS0067
 
+        private string userSnippetsFolder = SnipperSettings.DefaultUserSnippetsFolder;
+
         public async Task<Connection?> ActivateAsync(CancellationToken token)
         {
-            await Task.Yield();
+            var settings = await SnipperPackage.GetSettingsAsync(token);
+            userSnippetsFolder = settings.UserSnippetsFolder;
+            await TaskScheduler.Default;
 
-            var serverPath = SnipperBinaryLocator.Resolve(
-                SnipperPackage.Instance?.GetOptions()?.ServerPath);
+            var serverPath = SnipperBinaryLocator.Resolve(settings.ServerPath);
             if (serverPath is null)
                 return null;
 
-            var psi = new ProcessStartInfo(serverPath)
-            {
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            var process = Process.Start(psi)!;
+            var process = SnipperProcess.Start(serverPath);
             return new Connection(
                 process.StandardOutput.BaseStream,
                 process.StandardInput.BaseStream);
