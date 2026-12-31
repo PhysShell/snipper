@@ -505,6 +505,9 @@ fn extract_bare_dot_context(
         .prev_sibling()
         .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))?;
     let receiver_node = expression_ending(before_dot)?;
+    if is_in_declared_name(receiver_node, rules) {
+        return None;
+    }
     let receiver = source.get(receiver_node.byte_range())?.to_owned();
     Some(PostfixContext {
         receiver,
@@ -520,7 +523,7 @@ fn extract_bare_dot_context(
 /// The expression that ends where `node` ends: `node` itself, or the last named descendant
 /// that ends there when `node` is not an expression (`var d = users` → `users`,
 /// `Foo(users` → `users`). `None` when anything, such as `;` or `}`, follows the last
-/// expression inside `node`, or when the expression is a declared name (`int value`).
+/// expression inside `node`.
 #[cfg(feature = "backend-treesitter")]
 fn expression_ending(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     let mut current = node;
@@ -532,11 +535,27 @@ fn expression_ending(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_
         }
         current = last;
     }
-    let is_declared_name = current
-        .parent()
-        .and_then(|parent| parent.child_by_field_name("name"))
-        .is_some_and(|name| name == current);
-    (!is_declared_name).then_some(current)
+    Some(current)
+}
+
+/// Whether `node` is, or is part of, a name being declared (`int value`, `foreach (var item`,
+/// `namespace N.M`), looking up to the enclosing body.
+#[cfg(feature = "backend-treesitter")]
+fn is_in_declared_name(node: tree_sitter::Node<'_>, rules: &LanguageRules) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if rules.bare_dot_scope_kinds.contains(&parent.kind()) {
+            return false;
+        }
+        let is_name_field = parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name == current);
+        if is_name_field || is_declaration_name(current, rules) {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 /// Node kinds that are expressions in the C# and TypeScript grammars.
@@ -544,7 +563,19 @@ fn expression_ending(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_
 fn is_expression_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "identifier" | "this" | "base" | "string" | "number" | "template_string"
+        "identifier"
+            | "this"
+            | "base"
+            | "string"
+            | "number"
+            | "template_string"
+            | "array"
+            | "object"
+            | "regex"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
     ) || kind.ends_with("_expression")
         || kind.ends_with("_literal")
 }
@@ -835,13 +866,18 @@ mod tests {
     #[test]
     fn typescript_cursor_right_after_dot_is_a_postfix_site_with_empty_trigger() {
         let backend = TreeSitterBackend::typescript();
-        let source = "function f() { users. }";
-        let offset = source.find('.').unwrap() + 1;
-        let postfix = backend.classify(source, offset).unwrap().postfix;
-        assert_eq!(
-            postfix.map(|p| (p.receiver, p.trigger)),
-            Some(("users".to_owned(), String::new()))
-        );
+        for (marked, receiver) in [
+            ("function f() { users.‸ }", "users"),
+            ("function f() { const out = [1, 2].‸; }", "[1, 2]"),
+        ] {
+            let (source, offset) = caret(marked);
+            let postfix = backend.classify(&source, offset).unwrap().postfix;
+            assert_eq!(
+                postfix.map(|p| (p.receiver, p.trigger)),
+                Some((receiver.to_owned(), String::new())),
+                "{marked}"
+            );
+        }
     }
 
     #[cfg(feature = "lang-csharp")]
@@ -861,6 +897,7 @@ mod tests {
             "class C { void M() { var x = 1; .‸ } }",
             "class C { void M() { if (ok) { Save(); } .‸; } }",
             "class C { void M() { int value.‸; } }",
+            "class C { void M() { foreach (var item.‸ in users) { } } }",
         ] {
             let (source, offset) = caret(marked);
             let classified = backend.classify(&source, offset).unwrap();
@@ -894,6 +931,7 @@ mod tests {
         for marked in [
             "function f() { const result = 1; .‸ }",
             "namespace Outer { export namespace N.‸ {} }",
+            "namespace Outer { export namespace N.M.‸ {} }",
         ] {
             let (source, offset) = caret(marked);
             assert_eq!(
