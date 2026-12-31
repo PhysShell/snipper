@@ -57,5 +57,9 @@
     <Compile Include="..\Snipper.VisualStudio\TabstopInserter.cs" Link="src\TabstopInserter.cs" />
     <Compile Include="..\Snipper.VisualStudio\SnipperLanguageServerProvider.cs" Link="src\SnipperLanguageClient.cs" />
     <Compile Include="..\Snipper.VisualStudio\SnipperLspRpc.cs" Link="src\SnipperLspRpc.cs" />
+    <Compile Include="..\Snipper.VisualStudio\SnipperProcess.cs" Link="src\SnipperProcess.cs" />
+    <Compile Include="..\Snipper.VisualStudio\SnipperLog.cs" Link="src\SnipperLog.cs" />
+    <Compile Include="..\Snipper.VisualStudio\SnipperSettings.cs" Link="src\SnipperSettings.cs" />
+    <Compile Include="..\Snipper.VisualStudio\LspCompletion.cs" Link="src\LspCompletion.cs" />
   </ItemGroup>
 </Project>

@@ -7,6 +7,14 @@ namespace Snipper.VisualStudio.Tests;
 public class LspSnippetConverterTests
 {
     [Fact]
+    public void IndentContinuationLines_IndentsEveryLineAfterTheFirst()
+    {
+        var text = LspSnippetConverter.IndentContinuationLines("public C()\n{\n\t$0\n}", "        ");
+
+        Assert.Equal("public C()\n        {\n        \t$0\n        }", text);
+    }
+
+    [Fact]
     public void SingleTabstop_ConvertedToVsId()
     {
         var xml = LspSnippetConverter.ToVsSnippetXml("public ${1:ClassName}() { }");

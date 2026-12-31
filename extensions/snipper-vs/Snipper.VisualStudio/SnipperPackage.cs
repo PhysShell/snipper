@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.TextManager.Interop;
 
 namespace Snipper.VisualStudio
@@ -24,7 +25,35 @@ namespace Snipper.VisualStudio
         {
             await base.InitializeAsync(cancellationToken, progress);
             await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+            options = GetOptions();
+            if (await GetServiceAsync(typeof(SVsOutputWindow)) is IVsOutputWindow output)
+            {
+                SnipperLog.Initialize(output);
+            }
             Instance = this;
+        }
+
+        private SnipperOptionsPage? options;
+
+        /// <summary>
+        /// The current options; loads the package first when nothing has loaded it yet
+        /// (it loads itself at startup only in Debug builds).
+        /// </summary>
+        internal static async Task<SnipperSettings> GetSettingsAsync(CancellationToken cancellationToken)
+        {
+            var mainThread = ThreadHelper.JoinableTaskFactory;
+            if (Instance is null && mainThread != null)
+            {
+                await mainThread.SwitchToMainThreadAsync(cancellationToken);
+                var services = AsyncServiceProvider.GlobalProvider;
+                if (services != null && await services.GetServiceAsync(typeof(SVsShell)) is IVsShell shell)
+                {
+                    var guid = new Guid(PackageGuidString);
+                    shell.LoadPackage(ref guid, out _);
+                }
+            }
+            var current = Instance?.options;
+            return new SnipperSettings(current?.ServerPath, current?.UserSnippetsFolder);
         }
 
         public SnipperOptionsPage GetOptions() =>

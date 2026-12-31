@@ -38,12 +38,13 @@ namespace Snipper.VisualStudio
         /// exercised in tests with only an <see cref="IVsExpansion"/> stub. Converts the
         /// LSP snippet body to VS snippet XML, parses it into an MSXML DOM node, and asks
         /// the buffer's expansion engine to insert it with tabstop navigation.
+        /// Returns false when nothing was inserted.
         /// </summary>
-        internal static void InsertSpecificSnippet(IVsExpansion expansion, int line, int col, string lspBody)
+        internal static bool InsertSpecificSnippet(IVsExpansion expansion, int line, int col, string lspBody)
         {
             var snippetNode = ParseSnippetXml(LspSnippetConverter.ToVsSnippetXml(lspBody));
             if (snippetNode is null)
-                return;
+                return false;
 
             var insertionPoint = new TextSpan
             {
@@ -53,13 +54,14 @@ namespace Snipper.VisualStudio
                 iEndIndex = col,
             };
 
-            expansion.InsertSpecificExpansion(
+            var result = expansion.InsertSpecificExpansion(
                 snippetNode,
                 insertionPoint,
                 NullExpansionClient.Instance,
                 CSharpLanguageGuid,
                 null,
                 out _);
+            return ErrorHandler.Succeeded(result);
         }
 
         /// <summary>

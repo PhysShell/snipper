@@ -27,6 +27,16 @@ namespace Snipper.VisualStudio
             return TabstopReferenceRegex.Replace(body, string.Empty);
         }
 
+        /// <summary>Starts every line after the first with <paramref name="indent"/>, so a multi-line body lines up with the line it is inserted into.</summary>
+        public static string IndentContinuationLines(string text, string indent)
+        {
+            if (indent.Length == 0)
+            {
+                return text;
+            }
+            return text.Replace("\n", "\n" + indent);
+        }
+
         // One pass over the LSP snippet syntax this converter supports: \$, ${N:label}, ${N}, $N and a lone $.
         private static readonly Regex SnippetTokenRegex =
             new(@"\\\$|\$\{(\d+):([^}]*)\}|\$\{(\d+)\}|\$(\d+)|\$", RegexOptions.Compiled);
