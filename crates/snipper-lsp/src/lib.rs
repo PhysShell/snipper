@@ -295,7 +295,10 @@ impl LanguageServer for SnipperLsp {
             .initialization_options
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
-        let user_folder = options.user_snippets_dir.or_else(|| {
+        let configured_folder = options
+            .user_snippets_dir
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let user_folder = configured_folder.or_else(|| {
             std::env::var_os("SNIPPER_USER_SNIPPETS")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)

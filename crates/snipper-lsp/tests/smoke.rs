@@ -60,7 +60,26 @@ fn start_server_with(
     (ChildStdin, BufReader<std::process::ChildStdout>, Child),
     serde_json::Value,
 ) {
+    start_server_in(
+        &std::env::current_dir().unwrap(),
+        source,
+        uri,
+        initialization_options,
+    )
+}
+
+/// Like [`start_server_with`], with the server started in `working_dir`.
+fn start_server_in(
+    working_dir: &std::path::Path,
+    source: &str,
+    uri: &str,
+    initialization_options: &serde_json::Value,
+) -> (
+    (ChildStdin, BufReader<std::process::ChildStdout>, Child),
+    serde_json::Value,
+) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_snipper-lsp"))
+        .current_dir(working_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -298,4 +317,33 @@ fn lsp_completion_can_be_left_to_the_client() {
     );
 
     shutdown_server(stdin, &mut stdout, 2, &mut child);
+}
+
+/// An empty `userSnippetsDir` means no user folder, not the server's working directory.
+#[test]
+fn lsp_empty_user_folder_does_not_read_the_working_directory() {
+    let working_dir =
+        std::env::temp_dir().join(format!("snipper-smoke-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&working_dir);
+    std::fs::create_dir_all(working_dir.join("csharp")).unwrap();
+    std::fs::write(
+        working_dir.join("csharp").join("planted.toml"),
+        user_pack("Planted snippet"),
+    )
+    .unwrap();
+
+    let ((mut stdin, mut stdout, mut child), _) = start_server_in(
+        &working_dir,
+        "hello",
+        "file:///user.cs",
+        &serde_json::json!({ "userSnippetsDir": "" }),
+    );
+    let labels = completion_labels(&mut stdin, &mut stdout, "file:///user.cs", 5, 2);
+
+    assert!(
+        !labels.iter().any(|l| l == "Planted snippet"),
+        "a pack in the working directory must not be read; got: {labels:?}"
+    );
+    shutdown_server(stdin, &mut stdout, 3, &mut child);
+    std::fs::remove_dir_all(&working_dir).unwrap();
 }
