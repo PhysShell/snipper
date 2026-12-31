@@ -505,7 +505,8 @@ fn extract_bare_dot_context(
         .prev_sibling()
         .or_else(|| lone_in_error.and_then(|error| error.prev_sibling()))?;
     let receiver_node = expression_ending(before_dot)?;
-    if is_in_declared_name(receiver_node, rules) {
+    if receiver_node.kind() == "declaration_expression" || is_in_declared_name(receiver_node, rules)
+    {
         return None;
     }
     let receiver = source.get(receiver_node.byte_range())?.to_owned();
@@ -539,7 +540,7 @@ fn expression_ending(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_
 }
 
 /// Whether `node` is, or is part of, a name being declared (`int value`, `foreach (var item`,
-/// `namespace N.M`), looking up to the enclosing body.
+/// `namespace N.M`) or a type (`type A = undefined`), looking up to the enclosing body.
 #[cfg(feature = "backend-treesitter")]
 fn is_in_declared_name(node: tree_sitter::Node<'_>, rules: &LanguageRules) -> bool {
     let mut current = node;
@@ -550,7 +551,8 @@ fn is_in_declared_name(node: tree_sitter::Node<'_>, rules: &LanguageRules) -> bo
         let is_name_field = parent
             .child_by_field_name("name")
             .is_some_and(|name| name == current);
-        if is_name_field || is_declaration_name(current, rules) {
+        let is_type = parent.kind().starts_with("type_") || parent.kind().ends_with("_type");
+        if is_name_field || is_type || is_declaration_name(current, rules) {
             return true;
         }
         current = parent;
@@ -869,6 +871,7 @@ mod tests {
         for (marked, receiver) in [
             ("function f() { users.‸ }", "users"),
             ("function f() { const out = [1, 2].‸; }", "[1, 2]"),
+            ("function f() { const a = undefined.‸; }", "undefined"),
         ] {
             let (source, offset) = caret(marked);
             let postfix = backend.classify(&source, offset).unwrap().postfix;
@@ -898,6 +901,7 @@ mod tests {
             "class C { void M() { if (ok) { Save(); } .‸; } }",
             "class C { void M() { int value.‸; } }",
             "class C { void M() { foreach (var item.‸ in users) { } } }",
+            "class C { void M() { F(out var result.‸); } }",
         ] {
             let (source, offset) = caret(marked);
             let classified = backend.classify(&source, offset).unwrap();
@@ -932,6 +936,7 @@ mod tests {
             "function f() { const result = 1; .‸ }",
             "namespace Outer { export namespace N.‸ {} }",
             "namespace Outer { export namespace N.M.‸ {} }",
+            "function f() { type A = undefined.‸; }",
         ] {
             let (source, offset) = caret(marked);
             assert_eq!(
