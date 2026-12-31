@@ -313,7 +313,9 @@ pub fn match_postfix(postfix: &PostfixContext, rules: &[Rule]) -> Vec<Candidate>
             label: rule.label.clone(),
             edit: TextEdit {
                 range: postfix.range,
-                new_text: rule.body.replace("$receiver", &postfix.receiver),
+                new_text: rule
+                    .body
+                    .replace("$receiver", &escape_snippet_text(&postfix.receiver)),
             },
         };
         match (&rule.requires, type_known) {
@@ -329,6 +331,18 @@ pub fn match_postfix(postfix: &PostfixContext, rules: &[Rule]) -> Vec<Candidate>
     tier0.extend(tier1);
     tier0.extend(tier2);
     tier0
+}
+
+/// Escapes source text for an LSP snippet body, so a `$` in the receiver stays literal.
+fn escape_snippet_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '$' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 /// Returns `true` when `rule` should be offered given `receiver_type`.
@@ -519,6 +533,16 @@ mod tests {
         let candidates = match_postfix(&postfix_ctx("xs", "fo"), &rules);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].trigger, "fod");
+    }
+
+    #[test]
+    fn match_postfix_keeps_snippet_syntax_in_receiver_literal() {
+        let rules = vec![postfix_rule("var", "var ${1:_} = $receiver;")];
+        let candidates = match_postfix(&postfix_ctx(r#"Get("$1", @"\}")"#, "var"), &rules);
+        assert_eq!(
+            candidates[0].edit.new_text,
+            r#"var ${1:_} = Get("\$1", @"\\\}");"#
+        );
     }
 
     #[test]
